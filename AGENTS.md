@@ -524,6 +524,9 @@ ReadbackFence supplements gs_stagesurface with D3D11 event queries or zero-timeo
 Never map a pending staging copy, spin, wait for a GPU query, or move graphics calls onto the detector
 worker. Every adapter must be destroyed inside a graphics context. Generation tags discard old samples
 after mode, colour, crop, dimensions or explicit detection changes. The worker only owns copied RGBA.
+Rate-limit sampling by elapsed ticks since submission, with an initial stagger. Never require an
+exact tick modulo: sources that render intermittently can miss that residue forever, including
+manual Auto-detect. The shared GPU fixture covers the button and its persisted Manual colour.
 
 Light wrap takes an explicit background-only source/scene, with weak ownership and balanced showing/
 active references. Filters do not own their parent's show_refs, so add_active_child alone does not keep

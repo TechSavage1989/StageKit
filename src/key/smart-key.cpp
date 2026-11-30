@@ -581,8 +581,13 @@ private:
 		poll_readbacks();
 		const bool wants_sample = forced_ ||
 					  (s.mode == ColorMode::Automatic && (!temporal_.detected() || s.continuous));
-		if (!wants_sample || !detector_ || last_submitted_ == frame_ ||
-		    (frame_ + uint64_t(phase_)) % uint64_t(s.sample_every) != 0)
+		if (!wants_sample || !detector_ || last_submitted_ == frame_)
+			return;
+		// A source need not draw on every OBS tick. An exact modulo slot can
+		// be missed forever when its render cadence aliases the sample period.
+		// Stagger the first sample, then accept the first draw after N ticks.
+		if (last_submitted_ == UINT64_MAX ? frame_ < uint64_t(phase_)
+						  : frame_ - last_submitted_ < uint64_t(s.sample_every))
 			return;
 		last_submitted_ = frame_;
 		Readback *available = nullptr;

@@ -21,7 +21,9 @@ export QT_QPA_PLATFORM=xcb LIBGL_ALWAYS_SOFTWARE=1
 export DEBUGINFOD_URLS=""
 obs_args=(--multi --disable-shutdown-check --disable-missing-files-check --disable-updater --verbose)
 status=0
-timeout 120 xvfb-run -a obs "${obs_args[@]}" > "$scratch/frontend.log" 2>&1 || status=$?
+# The prior suite used about 115 of 120 seconds. Allow the additional Smart Key
+# GPU/readback checks to finish while retaining a bounded watchdog.
+timeout 180 xvfb-run -a obs "${obs_args[@]}" > "$scratch/frontend.log" 2>&1 || status=$?
 if [[ "$status" == 0 ]] && test -f "$STAGEKIT_TEST_REPORT" && grep -qx PASS "$STAGEKIT_TEST_REPORT"; then
   grep -F -e '[camera transition test]' -e '[Studio transition test]' -e '[Auto Frame detection test]' -e '[window morph test]' -e '[capture settings test]' -e 'StageKit timer layout:' -e 'StageKit timer at ' -e 'StageKit timer dock:' "$scratch/frontend.log"
   echo 'PASS: replacement tools, labeled catalog search and clean OBS shutdown'
@@ -31,6 +33,6 @@ echo "OBS frontend exit status: $status"
 test ! -f "$STAGEKIT_TEST_REPORT" || cat "$STAGEKIT_TEST_REPORT"
 grep -F 'StageKit timer ' "$scratch/frontend.log" || true
 tail -75 "$scratch/frontend.log"
-timeout 120 xvfb-run -a gdb -q --batch -ex 'set pagination off' -ex run -ex 'bt 32' --args obs "${obs_args[@]}" > "$scratch/debug.log" 2>&1 || true
+timeout 180 xvfb-run -a gdb -q --batch -ex 'set pagination off' -ex run -ex 'bt 32' --args obs "${obs_args[@]}" > "$scratch/debug.log" 2>&1 || true
 grep -Ei 'received signal|#([0-9]+)[ ]|error:' "$scratch/debug.log" | tail -70 || true
 exit 1
