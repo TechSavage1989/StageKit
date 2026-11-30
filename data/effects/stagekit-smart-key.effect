@@ -1,6 +1,7 @@
 // StageKit Smart Key. Keep the colour math in sync with smart-key-math.hpp.
-// All working textures contain non-linear Rec.709/sRGB RGB. Only Final converts
-// to linear light, when the surrounding OBS drawing asks for it.
+// Captured colour textures are sRGB-encoded, linear-premultiplied RGBA. Sample
+// them as sRGB, unpremultiply in linear light, then convert to non-linear RGB
+// for Rec.709 keying. Matte textures and sampling-worker thumbnails are raw.
 
 uniform float4x4 ViewProj;
 uniform texture2d image;
@@ -57,7 +58,10 @@ float2 chroma(float3 c)
 
 float3 straight_color(float4 c)
 {
-	return saturate(c.rgb / max(c.a, 0.00001));
+	float3 value = saturate(c.rgb / max(c.a, 0.00001));
+	float3 low = 12.92 * value;
+	float3 high = 1.055 * pow(value, float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+	return lerp(low, high, step(float3(0.0031308, 0.0031308, 0.0031308), value));
 }
 
 float4 PSMatte(VertData v_in) : TARGET
@@ -195,10 +199,12 @@ float4 PSSample(VertData v_in) : TARGET
 	// Downsampling stays on the GPU. Four taps avoid a single camera pixel or
 	// compression edge deciding a histogram bin. Preserve premultiplied alpha.
 	float2 d = texel * 0.25;
-	return (image.Sample(linearClamp, v_in.uv + float2(-d.x, -d.y)) +
+	float4 mean = (image.Sample(linearClamp, v_in.uv + float2(-d.x, -d.y)) +
 		image.Sample(linearClamp, v_in.uv + float2(d.x, -d.y)) +
 		image.Sample(linearClamp, v_in.uv + float2(-d.x, d.y)) +
 		image.Sample(linearClamp, v_in.uv + float2(d.x, d.y))) * 0.25;
+	// The worker's RGBA8 contract is non-linear premultiplied, unlike capture.
+	return float4(straight_color(mean) * mean.a, mean.a);
 }
 
 technique Matte { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMatte(v_in); } }

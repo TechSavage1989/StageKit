@@ -16,7 +16,7 @@ the Free Software Foundation; either version 2 of the License, or
 namespace stagekit::smart_key {
 
 struct MatteFrame {
-	gs_texture_t *image = nullptr; // premultiplied, non-linear RGBA
+	gs_texture_t *image = nullptr; // sRGB-encoded linear-premultiplied RGBA; bind with texture_srgb
 	uint32_t width = 0, height = 0;
 	KeySettings key;
 };

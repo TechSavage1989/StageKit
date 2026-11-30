@@ -172,7 +172,7 @@ public:
 	{
 		if (!frame.image || !begin_pass(output_, frame.width, frame.height))
 			return nullptr;
-		gs_effect_set_texture(effect_.image, frame.image);
+		gs_effect_set_texture_srgb(effect_.image, frame.image);
 		effect_.color(frame.key);
 		return end_pass(output_, effect_, frame.image, frame.width, frame.height, "Matte");
 	}
@@ -187,6 +187,17 @@ struct RawDrawing {
 	bool linear = gs_set_linear_srgb(false);
 	RawDrawing() { gs_enable_framebuffer_srgb(false); }
 	~RawDrawing()
+	{
+		gs_set_linear_srgb(linear);
+		gs_enable_framebuffer_srgb(srgb);
+	}
+};
+
+struct SourceDrawing {
+	bool srgb = gs_framebuffer_srgb_enabled();
+	bool linear = gs_set_linear_srgb(true);
+	SourceDrawing() { gs_enable_framebuffer_srgb(true); }
+	~SourceDrawing()
 	{
 		gs_set_linear_srgb(linear);
 		gs_enable_framebuffer_srgb(srgb);
@@ -466,12 +477,15 @@ public:
 		math.key = temporal_.color();
 		gs_texture_t *input = nullptr, *alpha = nullptr, *background = nullptr;
 		{
-			// Force the capture itself to non-linear premultiplied RGBA too.
-			// Dividing encoded linear-premultiplied RGB by alpha would otherwise
-			// brighten translucent edges in OBS's float/linear Filters preview.
 			RawDrawing raw;
-			if (draw_filter_input(source_, input_, w, h))
-				input = gs_texrender_get_texture(input_);
+			{
+				// Scenes switch to linear drawing per item. Use that same contract
+				// for every source and decode/unpremultiply in the effect before
+				// computing non-linear chroma; encoded RGB / alpha is incorrect.
+				SourceDrawing capture;
+				if (draw_filter_input(source_, input_, w, h))
+					input = gs_texrender_get_texture(input_);
+			}
 			if (input) {
 				sample(input, *s);
 				alpha = matte_->render({input, w, h, math});
@@ -587,7 +601,7 @@ private:
 			++skipped_;
 			return;
 		}
-		gs_effect_set_texture(effect_.image, input);
+		gs_effect_set_texture_srgb(effect_.image, input);
 		effect_.direction(kSampleWidth, kSampleHeight, 0.0f, 0.0f);
 		gs_texture_t *thumbnail = end_pass(thumbnail_, effect_, input, kSampleWidth, kSampleHeight, "Sample");
 		if (!thumbnail)
@@ -620,7 +634,8 @@ private:
 	bool safe_background(obs_source_t *candidate) const
 	{
 		obs_source_t *parent = obs_filter_get_parent(source_);
-		if (!candidate || candidate == source_ || candidate == parent || obs_source_removed(candidate))
+		if (!candidate || candidate == source_ || candidate == parent || obs_source_removed(candidate) ||
+		    has_smart_key(candidate))
 			return false;
 		struct Check {
 			obs_source_t *filter;
@@ -631,11 +646,24 @@ private:
 			candidate,
 			[](obs_source_t *, obs_source_t *child, void *data) {
 				auto &c = *static_cast<Check *>(data);
-				if (child == c.parent || child == c.filter)
+				if (child == c.parent || child == c.filter || has_smart_key(child))
 					c.recursive = true;
 			},
 			&check);
 		return !check.recursive;
+	}
+
+	static bool has_smart_key(obs_source_t *source)
+	{
+		bool found = false;
+		obs_source_enum_filters(
+			source,
+			[](obs_source_t *, obs_source_t *filter, void *data) {
+				if (std::strcmp(obs_source_get_id(filter), kSmartKeyId) == 0)
+					*static_cast<bool *>(data) = true;
+			},
+			&found);
+		return found;
 	}
 
 	void set_background(obs_source_t *candidate)
@@ -672,6 +700,7 @@ private:
 
 	gs_texture_t *draw_background()
 	{
+		SourceDrawing capture;
 		obs_source_t *source = obs_weak_source_get_source(background_source_);
 		if (!safe_background(source)) {
 			obs_source_release(source);
@@ -704,9 +733,9 @@ private:
 		gs_enable_framebuffer_srgb(linear);
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-		gs_effect_set_texture(effect_.image, input);
+		gs_effect_set_texture_srgb(effect_.image, input);
 		gs_effect_set_texture(effect_.matte, alpha);
-		gs_effect_set_texture(effect_.background, background ? background : input);
+		gs_effect_set_texture_srgb(effect_.background, background ? background : input);
 		effect_.color(math);
 		effect_.direction(w, h, 0.0f, 1.0f);
 		gs_effect_set_float(effect_.feather, s.feather);

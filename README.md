@@ -1902,7 +1902,7 @@ continuously tracks slow changes with smoothing. No model download or additional
 | Choke / expand | 0 px | Positive values shrink the matte; negative values expand it. Range: -4 to 4 source pixels. |
 | Edge feather | 1 px | Small separable alpha blur. Range: 0 to 4 source pixels. |
 | Light wrap | 0% | Blend the selected background into keyed boundary pixels without changing alpha. |
-| Wrap background | (none) | Background source or background-only scene used for wrap. Self references and scenes containing the camera are rejected. |
+| Wrap background | (none) | Background source or background-only scene used for wrap. Sources or scene children carrying Smart Key are excluded to prevent feedback and activation cycles. |
 | Matte gamma | 1 | Above 1 increases partial coverage; below 1 reduces it. |
 | Matte contrast | 1 | Above 1 pushes coverage towards black and white. Below 1 lifts transparent areas and can bring the screen back. |
 | Crop left / Crop right / Crop top / Crop bottom | 0% | Garbage matte percentages, applied last. Crops do not resize the source; opposite crops that meet remove it completely. |

@@ -431,6 +431,139 @@ inline bool save_sheet(const QString &path, const std::vector<std::pair<QString,
 	return sheet.save(path);
 }
 
+inline bool half_gray(const Frame &frame, bool linear)
+{
+	const auto value = pixel(frame, 76, 47);
+	if (value[3] < 126 || value[3] > 130)
+		return false;
+	const auto decode = [](float color) {
+		return color <= 0.04045f ? color / 12.92f : std::pow((color + 0.055f) / 1.055f, 2.4f);
+	};
+	const float alpha = float(value[3]) / 255.0f;
+	const float expected = linear ? decode(0.46f) : 0.46f;
+	for (size_t channel = 0; channel < 3; ++channel) {
+		const float encoded = float(value[channel]) / 255.0f;
+		const float straight = (linear ? decode(encoded) : encoded) / alpha;
+		if (std::abs(straight - expected) > 0.015f)
+			return false;
+	}
+	return true;
+}
+
+inline void check_scene_input(QStringList &issues)
+{
+	// A scene explicitly enables linear rendering for its children. Testing a
+	// direct texture source alone would miss capture-state assumptions that fail
+	// when the very same half-alpha source is reached through a scene.
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_int(settings, "screen_color", kGreen);
+	auto *camera = obs_source_create_private("stagekit_test_smart_key_picture", "Smart Key scene camera", settings);
+	obs_data_release(settings);
+	auto *scene = obs_scene_create_private("Smart Key input scene");
+	if (!camera || !scene) {
+		expect(issues, false, "scene-input fixture can be created");
+		obs_source_release(camera);
+		obs_scene_release(scene);
+		return;
+	}
+	auto *source = obs_scene_get_source(scene);
+	auto *item = obs_scene_add(scene, camera);
+	settings = obs_source_get_settings(source);
+	obs_data_set_bool(settings, "custom_size", true);
+	obs_data_set_int(settings, "cx", kWidth);
+	obs_data_set_int(settings, "cy", kHeight);
+	obs_source_update(source, settings);
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_int(settings, "color_mode", 1);
+	obs_data_set_int(settings, "key_color", kGreen);
+	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_double(settings, "spill_strength", 0.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key scene filter", settings);
+	obs_data_release(settings);
+	if (item && filter) {
+		obs_source_filter_add(source, filter);
+		obs_source_inc_showing(source);
+		settle();
+		const Frame normal = capture(source), linear = capture(source, true);
+		expect(issues, half_gray(normal, false) && half_gray(linear, true),
+		       "scene input retains half-alpha gray color in normal and float-linear output");
+		expect(issues,
+		       pixel(normal, 12, 12)[3] <= 1 && pixel(normal, 80, 66)[3] >= 254 &&
+			       close_rgb(pixel(normal, 80, 66), {0.46f, 0.46f, 0.46f}),
+		       "scene input keys the screen while retaining the opaque gray subject");
+		obs_source_dec_showing(source);
+		obs_source_filter_remove(source, filter);
+	} else {
+		expect(issues, false, "Smart Key attaches to scene input");
+	}
+	obs_source_release(filter);
+	obs_scene_release(scene);
+	obs_source_release(camera);
+}
+
+inline void check_background_cycles(QStringList &issues, Fixture &fixture)
+{
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_int(settings, "screen_color", kBlue);
+	auto *other =
+		obs_source_create("stagekit_test_smart_key_picture", "Smart Key second camera", settings, nullptr);
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_int(settings, "color_mode", 1);
+	obs_data_set_int(settings, "key_color", kBlue);
+	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_double(settings, "spill_strength", 100.0);
+	obs_data_set_double(settings, "light_wrap", 100.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key second filter", settings);
+	obs_data_release(settings);
+	if (!other || !filter) {
+		expect(issues, false, "mutual-background fixture can be created");
+		obs_source_release(filter);
+		obs_source_release(other);
+		return;
+	}
+	obs_source_filter_add(other, filter);
+	settle();
+	const Frame first = capture(fixture.source), second = capture(other);
+	configure(filter, [&](obs_data_t *d) {
+		obs_data_set_string(d, "background_source", obs_source_get_uuid(fixture.source));
+	});
+	configure(fixture.filter,
+		  [&](obs_data_t *d) { obs_data_set_string(d, "background_source", obs_source_get_uuid(other)); });
+	expect(issues, !obs_source_showing(other) && capture(fixture.source) == first && capture(other) == second,
+	       "mutually referenced Smart Key cameras do not wrap or activate one another");
+	auto *container = obs_scene_create("Smart Key background containing a keyed camera");
+	if (container) {
+		obs_scene_add(container, other);
+		configure(fixture.filter, [&](obs_data_t *d) {
+			obs_data_set_string(d, "background_source",
+					    obs_source_get_uuid(obs_scene_get_source(container)));
+		});
+		expect(issues,
+		       !obs_source_showing(other) && !obs_source_showing(obs_scene_get_source(container)) &&
+			       capture(fixture.source) == first,
+		       "a background scene containing another Smart Key camera is rejected before activation");
+		configure(fixture.filter, [&](obs_data_t *d) {
+			obs_data_set_string(d, "background_source", obs_source_get_uuid(other));
+		});
+		obs_scene_release(container);
+	}
+	obs_source_inc_showing(other);
+	settle();
+	obs_source_dec_showing(fixture.source);
+	obs_source_dec_showing(other);
+	settle();
+	expect(issues, !obs_source_showing(fixture.source) && !obs_source_showing(other),
+	       "mutual background references cannot keep either hidden camera showing");
+	obs_source_inc_showing(fixture.source);
+	configure(fixture.filter, [](obs_data_t *d) { obs_data_set_string(d, "background_source", ""); });
+	configure(filter, [](obs_data_t *d) { obs_data_set_string(d, "background_source", ""); });
+	obs_source_filter_remove(other, filter);
+	obs_source_release(filter);
+	obs_source_release(other);
+}
+
 inline void check(QStringList &issues, const QString &capture_path = {})
 {
 	register_picture();
@@ -707,6 +840,18 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 		       "light wrap changes edge color from the chosen background without changing alpha or the interior");
 		expect(issues, pixel(wrapped, 76, 47) == pixel(no_background, 76, 47),
 		       "pre-existing source translucency does not turn an opaque key interior into a wrap edge");
+		obs_source_set_enabled(fixture.filter, false);
+		settle();
+		expect(issues, !obs_source_showing(background), "disabled key filter releases the background capture");
+		obs_source_set_enabled(fixture.filter, true);
+		settle();
+		expect(issues, obs_source_showing(background), "re-enabled key filter resumes the background capture");
+		obs_source_dec_showing(fixture.source);
+		settle();
+		expect(issues, !obs_source_showing(background),
+		       "hidden camera does not keep a background capture running");
+		obs_source_inc_showing(fixture.source);
+		settle();
 		configure(fixture.filter, [](obs_data_t *d) { obs_data_set_string(d, "background_source", ""); });
 		expect(issues, !obs_source_showing(background),
 		       "clearing the background releases its showing reference");
@@ -714,6 +859,8 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 	} else {
 		expect(issues, false, "light-wrap background can be created");
 	}
+	check_background_cycles(issues, fixture);
+	check_scene_input(issues);
 	expect(issues, save_sheet(capture_path, sheets), "genuine rendered contact sheet is saved");
 	const Probe final = probe(fixture.filter);
 	printf("Smart Key sample counts: issued=%lld completed=%lld pending=%lld skipped=%lld rejected=%lld\n",

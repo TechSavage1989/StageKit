@@ -38,8 +38,11 @@ nonblocking D3D11 event/GL sync completion. Unknown or failed completion backend
 sampling while leaving Manual usable. MatteProvider is the future segmentation boundary; no AI
 model, runtime, feature switch or new distributed dependency is included in phase one.
 
-Local scalar validation passes 64 checks plus 10,000 RGB/key pairs with C++17 warnings as errors,
-ASan and UBSan. LeakSanitizer was unavailable under the supervised local process environment.
+Local native compilation against upstream OBS 31.1.1 and Qt 6.8.2 passed with warnings as errors:
+the complete plugin, replacement test, frontend probe and scalar-test executable all link with no
+new warnings. Local scalar validation passes 64 checks plus 10,000 RGB/key pairs, ASan and UBSan.
+LeakSanitizer was unavailable under the supervised local process environment. Local graphics execution
+was unavailable because Xvfb could not create its sockets; compilation is not shader runtime proof.
 The shared actual-GPU fixture is integrated into Linux native and Windows frontend validation;
 STAGEKIT_TEST_ONLY_SMART_KEY selects it and writes a synthetic output contact sheet. Cross-platform
 builds and runtime results must be recorded below when they complete. Do not claim sub-1 ms timing
