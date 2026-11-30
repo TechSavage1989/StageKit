@@ -9,6 +9,7 @@
 #include "visible-bounds-reuse-test.hpp"
 #include "shadow-reuse-test.hpp"
 #include "scene-controller-test.hpp"
+#include "smart-key-test.hpp"
 #include <graphics/vec2.h>
 #include <QApplication>
 #include <dlfcn.h>
@@ -145,6 +146,15 @@ int main(int argc, char **argv)
 		return 1;
 	if (!load_module(plugin_bin, plugin_data))
 		return 1;
+	if (qEnvironmentVariableIsSet("STAGEKIT_TEST_ONLY_SMART_KEY")) {
+		obs_post_load_modules();
+		QStringList issues;
+		smart_key_test::check(issues, QString::fromStdString(out + "/smart-key.png"));
+		check(issues.isEmpty(), "Smart Key GPU fixture: " + issues.join(", ").toStdString());
+		obs_wait_for_destroy_queue();
+		obs_shutdown();
+		return failures ? 1 : 0;
+	}
 
 	QStringList native_issues;
 	obs_hotkey_enable_callback_rerouting(true);
@@ -153,6 +163,7 @@ int main(int argc, char **argv)
 	window_morph_test::check(native_issues, QString::fromStdString(out + "/window-morph.png"));
 	capture_settings_test::check(native_issues);
 	shadow_reuse_test::check(native_issues);
+	smart_key_test::check(native_issues, QString::fromStdString(out + "/smart-key.png"));
 	obs_hotkey_enable_callback_rerouting(false);
 	check(native_issues.isEmpty(),
 	      "native component renders and saved IDs: " + native_issues.join(", ").toStdString());

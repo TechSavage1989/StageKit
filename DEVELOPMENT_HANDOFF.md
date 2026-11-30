@@ -23,6 +23,33 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | `SHADOW_FLICKER`, `SHADOW_EACH`, `TOOLTIPS` | 32, 13, 12 |
 | The other nineteen gates (the test program's waiting changed for all of them) | all passed |
 
+## Smart Key source filter (feature branch)
+
+The new stagekit_smart_key source filter adds automatic or manual key colour, a border-weighted
+96 by 54 chroma histogram, confidence rejection, optional frame-rate-independent EMA tracking,
+normalized Rec.709 CbCr keying with separate luma protection, arbitrary-hue spill suppression,
+choke/expand, separable alpha feather, gamma/contrast, garbage crop and final/matte/spill views.
+An explicit background source or background-only scene supplies low-resolution light wrap.
+The filter preserves source alpha and source dimensions and leaves older filter implementations alone.
+
+Source and GPU-completion adapters are in src/key; one isolated stagekit-smart-key.effect supplies
+the GPU passes. The worker handles only copied thumbnails. A fixed staging ring maps only after
+nonblocking D3D11 event/GL sync completion. Unknown or failed completion backends disable automatic
+sampling while leaving Manual usable. MatteProvider is the future segmentation boundary; no AI
+model, runtime, feature switch or new distributed dependency is included in phase one.
+
+Local scalar validation passes 64 checks plus 10,000 RGB/key pairs with C++17 warnings as errors,
+ASan and UBSan. LeakSanitizer was unavailable under the supervised local process environment.
+The shared actual-GPU fixture is integrated into Linux native and Windows frontend validation;
+STAGEKIT_TEST_ONLY_SMART_KEY selects it and writes a synthetic output contact sheet. Cross-platform
+builds and runtime results must be recorded below when they complete. Do not claim sub-1 ms timing
+or superiority over OBS's built-ins without a controlled hardware/video comparison.
+
+Known limits: matching subject/screen colour cannot be recovered; auto requires coloured screen on
+two borders; warm skin protection is heuristic; processing is SDR; source-filter APIs do not expose
+the already-composited background, so wrap uses explicit source-frame alignment. README contains
+the complete setting names, defaults and quick-start tuning steps.
+
 ## Window layout saved on the window's Close event (beta264)
 
 The owner: "the stagekit dock keeps resizing after obs loads and ignores the stored window layout".

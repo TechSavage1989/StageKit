@@ -10,6 +10,7 @@
 #include "shadow-reuse-test.hpp"
 #include "scene-controller-dock-test.hpp"
 #include "control-panel-test.hpp"
+#include "smart-key-test.hpp"
 #ifdef _WIN32
 #include "windows-render-timing-test.hpp"
 #endif
@@ -241,6 +242,11 @@ static void finish_probe(const QStringList &issues)
 static void exercise()
 {
 	QStringList issues;
+	if (qEnvironmentVariableIsSet("STAGEKIT_TEST_ONLY_SMART_KEY")) {
+		smart_key_test::check(issues, qEnvironmentVariable("STAGEKIT_SMART_KEY_CAPTURE"));
+		finish_probe(issues);
+		return;
+	}
 	check_ndi_preference(issues);
 	if (qEnvironmentVariable("STAGEKIT_TEST_NDI") == "restart") {
 		quick_test::check_restart(issues);
@@ -344,6 +350,7 @@ static void exercise()
 	capture_settings_test::check(issues);
 	visible_bounds_reuse_test::check(issues);
 	shadow_reuse_test::check(issues);
+	smart_key_test::check(issues, qEnvironmentVariable("STAGEKIT_SMART_KEY_CAPTURE"));
 	scene_controller_test::check(issues);
 	scene_controller_test::check_migration(issues);
 	scene_controller_dock_test::check(issues, false);

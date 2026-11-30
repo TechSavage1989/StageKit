@@ -36,6 +36,8 @@ on:
       - 'src/placement/visibility-link.*'
       - 'src/capture/app-capture.cpp'
       - 'src/frame/**'
+      - 'src/key/**'
+      - 'tests/smart-key*'
       - 'src/api/vendor-api.cpp'
       - 'src/common/item-transition.*'
       - 'src/placement/show-in-scenes.*'
@@ -71,6 +73,10 @@ jobs:
         run: |
           c++ -std=c++17 -O2 tests/alpha-bounds-test.cpp -o "$RUNNER_TEMP/alpha-bounds"
           "$RUNNER_TEMP/alpha-bounds"
+      - name: Check Smart Key synthetic math
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/smart-key-math-test.cpp -o "$RUNNER_TEMP/smart-key-math"
+          "$RUNNER_TEMP/smart-key-math"
       - name: Install OBS development files
         run: |
           set -euo pipefail

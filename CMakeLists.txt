@@ -150,6 +150,12 @@ target_sources(
     src/placement/show-in-scenes.hpp
     src/shape/corners.cpp
     src/shape/corners.hpp
+    src/key/smart-key.cpp
+    src/key/smart-key.hpp
+    src/key/smart-key-math.hpp
+    src/key/matte-provider.hpp
+    src/key/readback-fence.cpp
+    src/key/readback-fence.hpp
     src/shadow/shadow-backdrop.cpp
     src/shadow/shadow-backdrop.hpp
     src/blur/ramp-blur.cpp

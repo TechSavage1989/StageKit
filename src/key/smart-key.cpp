@@ -1,0 +1,923 @@
+/*
+StageKit - quality-of-life tools for OBS Studio
+Copyright (C) 2026 StageKit contributors
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+*/
+
+#include "smart-key.hpp"
+#include "matte-provider.hpp"
+#include "readback-fence.hpp"
+#include "../common/filter-input.hpp"
+#include "../common/timing.hpp"
+#include "../common/tooltip.hpp"
+
+#include <obs-module.h>
+#include <graphics/vec2.h>
+#include <graphics/vec3.h>
+#include <graphics/vec4.h>
+#include <plugin-support.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace stagekit {
+namespace {
+
+namespace key = smart_key;
+
+constexpr uint32_t kSampleWidth = 96, kSampleHeight = 54;
+constexpr size_t kSampleBytes = size_t(kSampleWidth) * kSampleHeight * 4;
+constexpr size_t kReadbackSlots = 3;
+
+// Saved enum values: append only.
+enum class ColorMode { Automatic = 0, Manual = 1 };
+enum class ViewMode { Final = 0, Matte = 1, Spill = 2 };
+
+float number(obs_data_t *data, const char *name, float fallback, float low, float high)
+{
+	const double value = obs_data_get_double(data, name);
+	return std::isfinite(value) ? float(std::clamp(value, double(low), double(high))) : fallback;
+}
+
+key::Rgb unpack(uint32_t color)
+{
+	return {float(color & 255u) / 255.0f, float((color >> 8) & 255u) / 255.0f,
+		float((color >> 16) & 255u) / 255.0f};
+}
+
+uint32_t pack(key::Rgb color)
+{
+	return 0xff000000u | uint32_t(std::lround(key::saturate(color.r) * 255.0f)) |
+	       (uint32_t(std::lround(key::saturate(color.g) * 255.0f)) << 8) |
+	       (uint32_t(std::lround(key::saturate(color.b) * 255.0f)) << 16);
+}
+
+struct Settings {
+	key::KeySettings math;
+	key::Crop crop;
+	ColorMode mode = ColorMode::Automatic;
+	ViewMode view = ViewMode::Final;
+	bool continuous = false;
+	float choke = 0.0f, feather = 1.0f, wrap = 0.0f;
+	int sample_every = 12;
+	uint32_t manual_color = 0xff00ff00u;
+	uint64_t revision = 0;
+	std::string background;
+};
+
+// OBS clears per-technique values between effect loops. Set every value a pass
+// reads, even if an earlier pass used the same one; D3D does not forgive omissions.
+struct Effect {
+	gs_effect_t *effect = nullptr;
+	gs_eparam_t *image = nullptr, *matte = nullptr, *background = nullptr, *key_rgb = nullptr;
+	gs_eparam_t *thresholds = nullptr, *texel = nullptr, *axis = nullptr, *choke = nullptr;
+	gs_eparam_t *feather = nullptr, *curve = nullptr, *crop = nullptr, *wrap = nullptr;
+	gs_eparam_t *view = nullptr, *output_linear = nullptr;
+
+	bool load()
+	{
+		char *path = obs_module_file("effects/stagekit-smart-key.effect");
+		char *errors = nullptr;
+		effect = path ? gs_effect_create_from_file(path, &errors) : nullptr;
+		if (!effect)
+			obs_log(LOG_ERROR, "Smart Key: failed to load effect: %s", errors ? errors : "not found");
+		bfree(errors);
+		bfree(path);
+		if (!effect)
+			return false;
+		image = gs_effect_get_param_by_name(effect, "image");
+		matte = gs_effect_get_param_by_name(effect, "matte_image");
+		background = gs_effect_get_param_by_name(effect, "background_image");
+		key_rgb = gs_effect_get_param_by_name(effect, "key_rgb");
+		thresholds = gs_effect_get_param_by_name(effect, "thresholds");
+		texel = gs_effect_get_param_by_name(effect, "texel");
+		axis = gs_effect_get_param_by_name(effect, "axis");
+		choke = gs_effect_get_param_by_name(effect, "choke");
+		feather = gs_effect_get_param_by_name(effect, "feather");
+		curve = gs_effect_get_param_by_name(effect, "matte_curve");
+		crop = gs_effect_get_param_by_name(effect, "crop");
+		wrap = gs_effect_get_param_by_name(effect, "light_wrap");
+		view = gs_effect_get_param_by_name(effect, "view_mode");
+		output_linear = gs_effect_get_param_by_name(effect, "output_linear");
+		for (const char *name : {"Matte", "Morphology", "Feather", "Final", "Sample"})
+			if (!gs_effect_get_technique(effect, name))
+				return false;
+		return image && matte && background && key_rgb && thresholds && texel && axis && choke && feather &&
+		       curve && crop && wrap && view && output_linear;
+	}
+
+	void color(const key::KeySettings &s)
+	{
+		vec3 rgb;
+		vec3_set(&rgb, s.key.r, s.key.g, s.key.b);
+		vec4 values;
+		vec4_set(&values, s.similarity, s.smoothness, s.luma_tolerance, s.spill);
+		gs_effect_set_vec3(key_rgb, &rgb);
+		gs_effect_set_vec4(thresholds, &values);
+	}
+
+	void direction(uint32_t w, uint32_t h, float x, float y)
+	{
+		vec2 pixel, dir;
+		vec2_set(&pixel, 1.0f / float(w), 1.0f / float(h));
+		vec2_set(&dir, x, y);
+		gs_effect_set_vec2(texel, &pixel);
+		gs_effect_set_vec2(axis, &dir);
+	}
+};
+
+bool begin_pass(gs_texrender_t *into, uint32_t w, uint32_t h)
+{
+	if (!into)
+		return false;
+	gs_texrender_reset(into);
+	if (!gs_texrender_begin(into, w, h))
+		return false;
+	gs_ortho(0.0f, float(w), 0.0f, float(h), -100.0f, 100.0f);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	return true;
+}
+
+gs_texture_t *end_pass(gs_texrender_t *into, Effect &effect, gs_texture_t *input, uint32_t w, uint32_t h,
+		       const char *technique)
+{
+	while (gs_effect_loop(effect.effect, technique))
+		gs_draw_sprite(input, 0, w, h);
+	gs_blend_state_pop();
+	gs_texrender_end(into);
+	return gs_texrender_get_texture(into);
+}
+
+class ChromaMatte final : public key::MatteProvider {
+public:
+	explicit ChromaMatte(Effect &effect) : effect_(effect), output_(gs_texrender_create(GS_R16F, GS_ZS_NONE)) {}
+	~ChromaMatte() override { gs_texrender_destroy(output_); }
+	gs_texture_t *render(const key::MatteFrame &frame) override
+	{
+		if (!frame.image || !begin_pass(output_, frame.width, frame.height))
+			return nullptr;
+		gs_effect_set_texture(effect_.image, frame.image);
+		effect_.color(frame.key);
+		return end_pass(output_, effect_, frame.image, frame.width, frame.height, "Matte");
+	}
+
+private:
+	Effect &effect_;
+	gs_texrender_t *output_ = nullptr;
+};
+
+struct RawDrawing {
+	bool srgb = gs_framebuffer_srgb_enabled();
+	bool linear = gs_set_linear_srgb(false);
+	RawDrawing() { gs_enable_framebuffer_srgb(false); }
+	~RawDrawing()
+	{
+		gs_set_linear_srgb(linear);
+		gs_enable_framebuffer_srgb(srgb);
+	}
+};
+
+// A fixed single-job mailbox. Render uses try_lock, never waits for histogram
+// work, and maps only a GPU-completed staging resource. The worker calls no OBS
+// API and never takes the graphics lock. New generations discard stale results.
+class Detector {
+public:
+	struct Job {
+		std::array<uint8_t, kSampleBytes> pixels{};
+		key::Crop crop;
+		uint64_t generation = 0;
+	};
+	struct Result {
+		key::Detection detection;
+		uint64_t generation = 0;
+	};
+
+	Detector() : worker_([this] { run(); }) {}
+	~Detector()
+	{
+		{
+			std::lock_guard lock(mutex_);
+			stopping_ = true;
+		}
+		wake_.notify_one();
+		worker_.join();
+	}
+
+	bool submit(const uint8_t *pixels, uint32_t stride, key::Crop crop, uint64_t generation)
+	{
+		std::unique_lock lock(mutex_, std::try_to_lock);
+		if (!lock || queued_)
+			return false;
+		for (uint32_t y = 0; y < kSampleHeight; ++y)
+			memcpy(job_.pixels.data() + size_t(y) * kSampleWidth * 4, pixels + size_t(y) * stride,
+			       size_t(kSampleWidth) * 4);
+		job_.crop = crop;
+		job_.generation = generation;
+		queued_ = true;
+		wake_.notify_one();
+		return true;
+	}
+
+	bool take(Result &result)
+	{
+		std::unique_lock lock(mutex_, std::try_to_lock);
+		if (!lock || !result_ready_)
+			return false;
+		result = result_;
+		result_ready_ = false;
+		return true;
+	}
+
+private:
+	void run()
+	{
+		for (;;) {
+			Job next;
+			{
+				std::unique_lock lock(mutex_);
+				wake_.wait(lock, [this] { return stopping_ || queued_; });
+				if (stopping_)
+					return;
+				next = job_;
+				queued_ = false;
+			}
+			Result result{key::detect_key_rgba(next.pixels.data(), kSampleWidth, kSampleHeight,
+							   size_t(kSampleWidth) * 4, next.crop),
+				      next.generation};
+			std::lock_guard lock(mutex_);
+			result_ = result;
+			result_ready_ = true;
+		}
+	}
+
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	bool stopping_ = false, queued_ = false, result_ready_ = false;
+	Job job_;
+	Result result_;
+	std::thread worker_;
+};
+
+struct Readback {
+	gs_stagesurf_t *stage = nullptr;
+	std::unique_ptr<key::ReadbackFence> fence;
+	key::Crop crop;
+	uint64_t generation = 0, frame = 0;
+	bool pending = false;
+};
+
+class SmartKey {
+public:
+	SmartKey(obs_data_t *settings, obs_source_t *source) : source_(source)
+	{
+		update(settings);
+		obs_enter_graphics();
+		ready_ = effect_.load();
+		input_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		thumbnail_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		background_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		for (auto &texture : scratch_)
+			texture = gs_texrender_create(GS_R16F, GS_ZS_NONE);
+		if (ready_)
+			matte_ = std::make_unique<ChromaMatte>(effect_);
+		for (auto &slot : readbacks_) {
+			slot.stage = gs_stagesurface_create(kSampleWidth, kSampleHeight, GS_RGBA);
+			slot.fence = std::make_unique<key::ReadbackFence>();
+			if (slot.stage && slot.fence->supported())
+				auto_available_ = true;
+		}
+		ready_ = ready_ && input_ && thumbnail_ && background_ && scratch_[0] && scratch_[1];
+		obs_leave_graphics();
+		try {
+			detector_ = std::make_unique<Detector>();
+		} catch (const std::system_error &error) {
+			auto_available_ = false;
+			obs_log(LOG_WARNING, "Smart Key: automatic detection unavailable: %s", error.what());
+		}
+		if (!auto_available_)
+			obs_log(LOG_WARNING, "Smart Key: asynchronous sampling unavailable; use the manual key colour");
+		phase_ = stagger_phase(source_, 12);
+		proc_handler_add(
+			obs_source_get_proc_handler(source_), "void smart_key_detect()",
+			[](void *data, calldata_t *) { static_cast<SmartKey *>(data)->request_detection(); }, this);
+		proc_handler_add(
+			obs_source_get_proc_handler(source_),
+			"void smart_key_probe(out bool ready, out bool detected, out float confidence, out int key_color, "
+			"out int issued, out int completed, out int pending, out int skipped, out int rejected)",
+			[](void *data, calldata_t *call) { static_cast<SmartKey *>(data)->probe(call); }, this);
+	}
+
+	~SmartKey()
+	{
+		detector_.reset();
+		set_background(nullptr);
+		obs_enter_graphics();
+		for (auto &slot : readbacks_) {
+			slot.fence.reset();
+			gs_stagesurface_destroy(slot.stage);
+		}
+		matte_.reset();
+		for (auto *texture : scratch_)
+			gs_texrender_destroy(texture);
+		gs_texrender_destroy(background_);
+		gs_texrender_destroy(thumbnail_);
+		gs_texrender_destroy(input_);
+		gs_effect_destroy(effect_.effect);
+		obs_leave_graphics();
+	}
+
+	void update(obs_data_t *settings)
+	{
+		auto s = std::make_shared<Settings>();
+		s->mode = obs_data_get_int(settings, "color_mode") == 1 ? ColorMode::Manual : ColorMode::Automatic;
+		s->manual_color = uint32_t(obs_data_get_int(settings, "key_color")) | 0xff000000u;
+		s->math.key = unpack(s->manual_color);
+		s->math.similarity = number(settings, "similarity", 10.0f, 0.0f, 100.0f) * 0.01f;
+		s->math.smoothness = number(settings, "smoothness", 8.0f, 0.0f, 100.0f) * 0.01f;
+		s->math.luma_tolerance = number(settings, "luma_tolerance", 100.0f, 0.0f, 100.0f) * 0.01f;
+		s->math.spill = number(settings, "spill_strength", 65.0f, 0.0f, 100.0f) * 0.01f;
+		s->math.gamma = number(settings, "matte_gamma", 1.0f, 0.1f, 4.0f);
+		s->math.contrast = number(settings, "matte_contrast", 1.0f, 0.1f, 4.0f);
+		s->crop = {number(settings, "crop_left", 0.0f, 0.0f, 100.0f) * 0.01f,
+			   number(settings, "crop_right", 0.0f, 0.0f, 100.0f) * 0.01f,
+			   number(settings, "crop_top", 0.0f, 0.0f, 100.0f) * 0.01f,
+			   number(settings, "crop_bottom", 0.0f, 0.0f, 100.0f) * 0.01f};
+		s->continuous = obs_data_get_bool(settings, "continuous");
+		s->choke = number(settings, "choke", 0.0f, -4.0f, 4.0f);
+		s->feather = number(settings, "feather", 1.0f, 0.0f, 4.0f);
+		s->wrap = number(settings, "light_wrap", 0.0f, 0.0f, 100.0f) * 0.01f;
+		s->sample_every = int(std::clamp(obs_data_get_int(settings, "sample_every"), 6LL, 120LL));
+		s->view = ViewMode(std::clamp(obs_data_get_int(settings, "view_mode"), 0LL, 2LL));
+		s->background = obs_data_get_string(settings, "background_source");
+		const auto previous = config();
+		const bool changed = !previous || s->mode != previous->mode ||
+				     s->manual_color != previous->manual_color || s->crop.left != previous->crop.left ||
+				     s->crop.right != previous->crop.right || s->crop.top != previous->crop.top ||
+				     s->crop.bottom != previous->crop.bottom;
+		s->revision = changed ? ++config_revision_ : previous->revision;
+		// Resume with the last confident auto colour, then reacquire from live input.
+		if (!previous && s->mode == ColorMode::Automatic && obs_data_has_user_value(settings, "detected_color"))
+			s->math.key = unpack(uint32_t(obs_data_get_int(settings, "detected_color")));
+		std::atomic_store(&settings_, std::shared_ptr<const Settings>(std::move(s)));
+	}
+
+	void tick(float seconds)
+	{
+		++frame_;
+		const auto s = config();
+		synchronize(*s);
+		Detector::Result result;
+		if (detector_ && detector_->take(result)) {
+			const bool locked = !forced_ && temporal_.detected() &&
+					    (s->mode == ColorMode::Manual || !s->continuous);
+			if (result.generation != generation_ || locked ||
+			    !temporal_.observe(result.detection, forced_)) {
+				++rejected_;
+			} else {
+				++completed_;
+				confidence_ = result.detection.confidence;
+				detected_ = true;
+				const bool manual_request = forced_ && s->mode == ColorMode::Manual;
+				forced_ = false;
+				obs_data_t *saved = obs_source_get_settings(source_);
+				obs_data_set_int(saved, "detected_color", pack(result.detection.color));
+				if (manual_request) {
+					manual_commit_color_ = pack(result.detection.color);
+					obs_data_set_int(saved, "key_color", manual_commit_color_);
+					obs_source_update(source_, saved);
+				}
+				obs_data_release(saved);
+				if (!s->continuous || manual_request)
+					obs_source_update_properties(source_);
+			}
+		}
+		active_color_ = pack(temporal_.advance(seconds));
+		const bool use_background = s->wrap > 0.0f && s->view == ViewMode::Final &&
+					    obs_source_enabled(source_) && !s->background.empty();
+		if (use_background) {
+			if (background_id_ != s->background || --background_countdown_ <= 0) {
+				background_countdown_ = 30;
+				background_id_ = s->background;
+				obs_source_t *candidate = obs_get_source_by_uuid(s->background.c_str());
+				set_background(safe_background(candidate) ? candidate : nullptr);
+				obs_source_release(candidate);
+			}
+		} else {
+			set_background(nullptr);
+			background_id_.clear();
+		}
+		obs_source_t *parent = obs_filter_get_parent(source_);
+		background_activity(use_background && parent && obs_source_showing(parent),
+				    use_background && parent && obs_source_active(parent));
+	}
+
+	void request_detection() { ++requests_; }
+	obs_source_t *source() const { return source_; }
+	bool ready() const { return ready_; }
+	bool detected() const { return detected_; }
+	bool auto_available() const { return auto_available_; }
+	bool automatic() const { return config()->mode == ColorMode::Automatic; }
+
+	void render()
+	{
+		// A background reference can change while its scene is being edited.
+		// The tree check below is primary; this prevents last-moment reentry too.
+		if (drawing_)
+			return;
+		obs_source_t *target = obs_filter_get_target(source_);
+		const uint32_t w = target ? obs_source_get_base_width(target) : 0;
+		const uint32_t h = target ? obs_source_get_base_height(target) : 0;
+		if (!ready_ || !w || !h || !obs_filter_get_parent(source_)) {
+			skip_filter_input(source_);
+			return;
+		}
+		struct Drawing {
+			bool &value;
+			explicit Drawing(bool &flag) : value(flag) { value = true; }
+			~Drawing() { value = false; }
+		} drawing(drawing_);
+		const auto s = config();
+		synchronize(*s);
+		if (width_ != w || height_ != h) {
+			width_ = w;
+			height_ = h;
+			++generation_;
+			last_polled_ = UINT64_MAX;
+		}
+		// Never cache this across draws: Standby/Morph may supply a different
+		// image through the very same filter twice within one OBS video frame.
+		key::KeySettings math = s->math;
+		math.key = temporal_.color();
+		gs_texture_t *input = nullptr, *alpha = nullptr, *background = nullptr;
+		{
+			// Force the capture itself to non-linear premultiplied RGBA too.
+			// Dividing encoded linear-premultiplied RGB by alpha would otherwise
+			// brighten translucent edges in OBS's float/linear Filters preview.
+			RawDrawing raw;
+			if (draw_filter_input(source_, input_, w, h))
+				input = gs_texrender_get_texture(input_);
+			if (input) {
+				sample(input, *s);
+				alpha = matte_->render({input, w, h, math});
+			}
+			if (alpha && std::abs(s->choke) > 0.0001f) {
+				alpha = edge_pass(scratch_[0], alpha, w, h, *s, 1.0f, 0.0f, "Morphology");
+				if (alpha)
+					alpha = edge_pass(scratch_[1], alpha, w, h, *s, 0.0f, 1.0f, "Morphology");
+			}
+			if (alpha && s->feather > 0.0001f)
+				alpha = edge_pass(scratch_[0], alpha, w, h, *s, 1.0f, 0.0f, "Feather");
+			if (alpha && s->wrap > 0.0f && s->view == ViewMode::Final)
+				background = draw_background();
+		}
+		if (!alpha) {
+			skip_filter_input(source_);
+			return;
+		}
+		compose(input, alpha, background, w, h, *s, math);
+	}
+
+private:
+	std::shared_ptr<const Settings> config() const { return std::atomic_load(&settings_); }
+
+	void synchronize(const Settings &s)
+	{
+		if (seen_revision_ != s.revision) {
+			const bool own_manual = manual_commit_color_ && s.mode == ColorMode::Manual &&
+						s.manual_color == manual_commit_color_;
+			const bool keep_auto = seen_revision_ && previous_mode_ == ColorMode::Automatic &&
+					       s.mode == ColorMode::Automatic && previous_color_ == s.manual_color;
+			const key::Rgb fallback = keep_auto ? temporal_.color() : s.math.key;
+			seen_revision_ = s.revision;
+			previous_mode_ = s.mode;
+			previous_color_ = s.manual_color;
+			manual_commit_color_ = 0;
+			++generation_;
+			temporal_.reset(fallback);
+			if (own_manual)
+				temporal_.observe({fallback, confidence_.load(), true}, true);
+			detected_ = own_manual;
+			if (!own_manual)
+				confidence_ = 0.0f;
+			forced_ = false;
+			active_color_ = pack(fallback);
+		}
+		const uint64_t request = requests_.load();
+		if (seen_request_ != request) {
+			seen_request_ = request;
+			++generation_;
+			forced_ = true;
+			detected_ = false;
+		}
+	}
+
+	void poll_readbacks()
+	{
+		if (last_polled_ == frame_)
+			return;
+		last_polled_ = frame_;
+		long long pending = 0;
+		for (auto &slot : readbacks_) {
+			if (!slot.pending)
+				continue;
+			const auto state = slot.fence->poll();
+			// Always separate submission from mapping by at least one tick.
+			if (state == key::ReadbackFence::State::Pending || slot.frame == frame_) {
+				++pending;
+				continue;
+			}
+			if (state == key::ReadbackFence::State::Ready && slot.generation == generation_) {
+				uint8_t *data = nullptr;
+				uint32_t stride = 0;
+				if (gs_stagesurface_map(slot.stage, &data, &stride)) {
+					if (!data || stride < kSampleWidth * 4 || !detector_ ||
+					    !detector_->submit(data, stride, slot.crop, slot.generation))
+						++skipped_;
+					gs_stagesurface_unmap(slot.stage);
+				} else {
+					++rejected_;
+				}
+			} else {
+				++rejected_;
+			}
+			slot.fence->reset();
+			slot.pending = false;
+		}
+		pending_ = pending;
+	}
+
+	void sample(gs_texture_t *input, const Settings &s)
+	{
+		poll_readbacks();
+		const bool wants_sample = forced_ ||
+					  (s.mode == ColorMode::Automatic && (!temporal_.detected() || s.continuous));
+		if (!wants_sample || !detector_ || last_submitted_ == frame_ ||
+		    (frame_ + uint64_t(phase_)) % uint64_t(s.sample_every) != 0)
+			return;
+		last_submitted_ = frame_;
+		Readback *available = nullptr;
+		for (auto &slot : readbacks_)
+			if (!slot.pending && slot.stage && slot.fence->supported()) {
+				available = &slot;
+				break;
+			}
+		if (!available) {
+			const bool supported =
+				std::any_of(readbacks_.begin(), readbacks_.end(),
+					    [](const Readback &slot) { return slot.stage && slot.fence->supported(); });
+			auto_available_ = supported;
+		}
+		if (!available || !begin_pass(thumbnail_, kSampleWidth, kSampleHeight)) {
+			++skipped_;
+			return;
+		}
+		gs_effect_set_texture(effect_.image, input);
+		effect_.direction(kSampleWidth, kSampleHeight, 0.0f, 0.0f);
+		gs_texture_t *thumbnail = end_pass(thumbnail_, effect_, input, kSampleWidth, kSampleHeight, "Sample");
+		if (!thumbnail)
+			return;
+		gs_stage_texture(available->stage, thumbnail);
+		if (!available->fence->insert()) {
+			++rejected_;
+			return;
+		}
+		available->pending = true;
+		available->generation = generation_;
+		available->frame = frame_;
+		available->crop = s.crop;
+		++pending_;
+		++issued_;
+	}
+
+	gs_texture_t *edge_pass(gs_texrender_t *into, gs_texture_t *input, uint32_t w, uint32_t h, const Settings &s,
+				float x, float y, const char *technique)
+	{
+		if (!begin_pass(into, w, h))
+			return nullptr;
+		gs_effect_set_texture(effect_.image, input);
+		effect_.direction(w, h, x, y);
+		gs_effect_set_float(effect_.choke, s.choke);
+		gs_effect_set_float(effect_.feather, s.feather);
+		return end_pass(into, effect_, input, w, h, technique);
+	}
+
+	bool safe_background(obs_source_t *candidate) const
+	{
+		obs_source_t *parent = obs_filter_get_parent(source_);
+		if (!candidate || candidate == source_ || candidate == parent || obs_source_removed(candidate))
+			return false;
+		struct Check {
+			obs_source_t *filter;
+			obs_source_t *parent;
+			bool recursive = false;
+		} check{source_, parent};
+		obs_source_enum_full_tree(
+			candidate,
+			[](obs_source_t *, obs_source_t *child, void *data) {
+				auto &c = *static_cast<Check *>(data);
+				if (child == c.parent || child == c.filter)
+					c.recursive = true;
+			},
+			&check);
+		return !check.recursive;
+	}
+
+	void set_background(obs_source_t *candidate)
+	{
+		if (obs_weak_source_references_source(background_source_, candidate))
+			return;
+		background_activity(false, false);
+		obs_weak_source_release(background_source_);
+		background_source_ = nullptr;
+		if (safe_background(candidate))
+			background_source_ = obs_source_get_weak_source(candidate);
+	}
+
+	void background_activity(bool showing, bool active)
+	{
+		// A filter's show_refs is zero even when its parent is displayed, so
+		// add_active_child alone cannot keep a hidden video/media source running.
+		// Balance our own auxiliary/main-view references; keep only weak ownership.
+		obs_source_t *source = obs_weak_source_get_source(background_source_);
+		if (source) {
+			if (showing && !background_showing_)
+				obs_source_inc_showing(source);
+			if (active && !background_active_)
+				obs_source_inc_active(source);
+			if (!active && background_active_)
+				obs_source_dec_active(source);
+			if (!showing && background_showing_)
+				obs_source_dec_showing(source);
+			obs_source_release(source);
+		}
+		background_showing_ = source && showing;
+		background_active_ = source && active;
+	}
+
+	gs_texture_t *draw_background()
+	{
+		obs_source_t *source = obs_weak_source_get_source(background_source_);
+		if (!safe_background(source)) {
+			obs_source_release(source);
+			return nullptr;
+		}
+		const uint32_t w = obs_source_get_width(source), h = obs_source_get_height(source);
+		gs_texture_t *result = nullptr;
+		// A tiny background capture provides the low-frequency edge colour.
+		// Its normalized coordinates intentionally match the filtered source.
+		if (w && h && begin_pass(background_, kSampleWidth, kSampleHeight)) {
+			vec4 clear;
+			vec4_zero(&clear);
+			gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+			gs_ortho(0.0f, float(w), 0.0f, float(h), -100.0f, 100.0f);
+			gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+						   GS_BLEND_INVSRCALPHA);
+			obs_source_video_render(source);
+			gs_blend_state_pop();
+			gs_texrender_end(background_);
+			result = gs_texrender_get_texture(background_);
+		}
+		obs_source_release(source);
+		return result;
+	}
+
+	void compose(gs_texture_t *input, gs_texture_t *alpha, gs_texture_t *background, uint32_t w, uint32_t h,
+		     const Settings &s, const key::KeySettings &math)
+	{
+		const bool linear = gs_get_linear_srgb(), previous = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(linear);
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+		gs_effect_set_texture(effect_.image, input);
+		gs_effect_set_texture(effect_.matte, alpha);
+		gs_effect_set_texture(effect_.background, background ? background : input);
+		effect_.color(math);
+		effect_.direction(w, h, 0.0f, 1.0f);
+		gs_effect_set_float(effect_.feather, s.feather);
+		vec2 curve;
+		vec2_set(&curve, math.gamma, math.contrast);
+		gs_effect_set_vec2(effect_.curve, &curve);
+		vec4 crop;
+		vec4_set(&crop, s.crop.left, s.crop.top, s.crop.right, s.crop.bottom);
+		gs_effect_set_vec4(effect_.crop, &crop);
+		gs_effect_set_float(effect_.wrap, background ? s.wrap : 0.0f);
+		gs_effect_set_int(effect_.view, int(s.view));
+		gs_effect_set_bool(effect_.output_linear, linear);
+		while (gs_effect_loop(effect_.effect, "Final"))
+			gs_draw_sprite(input, 0, w, h);
+		gs_blend_state_pop();
+		gs_enable_framebuffer_srgb(previous);
+	}
+
+	void probe(calldata_t *call) const
+	{
+		calldata_set_bool(call, "ready", ready_);
+		calldata_set_bool(call, "detected", detected_);
+		calldata_set_float(call, "confidence", confidence_);
+		calldata_set_int(call, "key_color", active_color_);
+		calldata_set_int(call, "issued", issued_);
+		calldata_set_int(call, "completed", completed_);
+		calldata_set_int(call, "pending", pending_);
+		calldata_set_int(call, "skipped", skipped_);
+		calldata_set_int(call, "rejected", rejected_);
+	}
+
+	obs_source_t *source_;
+	std::shared_ptr<const Settings> settings_;
+	std::atomic<uint64_t> config_revision_{0}, requests_{0};
+	std::atomic<bool> ready_{false}, detected_{false}, auto_available_{false};
+	std::atomic<float> confidence_{0.0f};
+	std::atomic<uint32_t> active_color_{0xff00ff00u};
+	std::atomic<long long> issued_{0}, completed_{0}, pending_{0}, skipped_{0}, rejected_{0};
+	Effect effect_;
+	std::unique_ptr<key::MatteProvider> matte_;
+	std::unique_ptr<Detector> detector_;
+	gs_texrender_t *input_ = nullptr, *thumbnail_ = nullptr, *background_ = nullptr;
+	std::array<gs_texrender_t *, 2> scratch_{};
+	std::array<Readback, kReadbackSlots> readbacks_;
+	key::TemporalKey temporal_;
+	uint64_t seen_revision_ = 0, seen_request_ = 0, generation_ = 0, frame_ = 0;
+	uint64_t last_polled_ = UINT64_MAX, last_submitted_ = UINT64_MAX;
+	uint32_t width_ = 0, height_ = 0;
+	uint32_t manual_commit_color_ = 0, previous_color_ = 0xff00ff00u;
+	ColorMode previous_mode_ = ColorMode::Automatic;
+	int phase_ = 0, background_countdown_ = 0;
+	bool forced_ = false, drawing_ = false;
+	bool background_showing_ = false, background_active_ = false;
+	obs_weak_source_t *background_source_ = nullptr;
+	std::string background_id_;
+};
+
+void slider(obs_properties_t *props, const char *name, const char *label, double low, double high, double step,
+	    const char *suffix = nullptr)
+{
+	auto *p = obs_properties_add_float_slider(props, name, obs_module_text(label), low, high, step);
+	if (suffix)
+		obs_property_float_set_suffix(p, suffix);
+	set_tip(p, obs_module_text((std::string(label) + ".Tip").c_str()));
+}
+
+bool mode_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool automatic = obs_data_get_int(settings, "color_mode") != 1;
+	obs_property_set_enabled(obs_properties_get(props, "key_color"), !automatic);
+	obs_property_set_enabled(obs_properties_get(props, "continuous"), automatic);
+	return true;
+}
+
+obs_properties_t *get_properties(void *data)
+{
+	auto *self = static_cast<SmartKey *>(data);
+	auto *props = obs_properties_create();
+	auto *color = obs_properties_create();
+	auto *mode = obs_properties_add_list(color, "color_mode", obs_module_text("SmartKey.ColorMode"),
+					     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(mode, obs_module_text("SmartKey.ColorMode.Auto"), int(ColorMode::Automatic));
+	obs_property_list_add_int(mode, obs_module_text("SmartKey.ColorMode.Manual"), int(ColorMode::Manual));
+	set_tip(mode, obs_module_text("SmartKey.ColorMode.Tip"));
+	obs_property_set_modified_callback(mode, mode_changed);
+	set_tip(obs_properties_add_color(color, "key_color", obs_module_text("SmartKey.Color")),
+		obs_module_text("SmartKey.Color.Tip"));
+	set_tip(obs_properties_add_bool(color, "continuous", obs_module_text("SmartKey.Continuous")),
+		obs_module_text("SmartKey.Continuous.Tip"));
+	auto *interval = obs_properties_add_int_slider(color, "sample_every", obs_module_text("SmartKey.SampleEvery"),
+						       6, 120, 1);
+	set_tip(interval, obs_module_text("SmartKey.SampleEvery.Tip"));
+	const char *status = !self || self->detected() ? "SmartKey.Status.Ready" : "SmartKey.Status.Waiting";
+	if (self && !self->automatic() && !self->detected())
+		status = "SmartKey.Status.Manual";
+	if (self && !self->auto_available())
+		status = "SmartKey.Status.NoSampling";
+	if (self && !self->ready())
+		status = "SmartKey.Status.Unavailable";
+	auto *info = obs_properties_add_text(color, "detection_status", obs_module_text(status), OBS_TEXT_INFO);
+	obs_property_text_set_info_word_wrap(info, true);
+	auto *detect = obs_properties_add_button2(
+		color, "auto_detect", obs_module_text("SmartKey.Detect"),
+		[](obs_properties_t *, obs_property_t *, void *private_data) {
+			if (auto *filter = static_cast<SmartKey *>(private_data))
+				filter->request_detection();
+			return false;
+		},
+		self);
+	set_tip(detect, obs_module_text("SmartKey.Detect.Tip"));
+	obs_properties_add_group(props, "key_group", obs_module_text("SmartKey.KeyGroup"), OBS_GROUP_NORMAL, color);
+
+	auto *matte = obs_properties_create();
+	slider(matte, "similarity", "SmartKey.Similarity", 0, 100, 0.1, "%");
+	slider(matte, "smoothness", "SmartKey.Smoothness", 0, 100, 0.1, "%");
+	slider(matte, "luma_tolerance", "SmartKey.LumaTolerance", 0, 100, 1, "%");
+	slider(matte, "matte_gamma", "SmartKey.Gamma", 0.1, 4, 0.01);
+	slider(matte, "matte_contrast", "SmartKey.Contrast", 0.1, 4, 0.01);
+	obs_properties_add_group(props, "matte_group", obs_module_text("SmartKey.MatteGroup"), OBS_GROUP_NORMAL, matte);
+
+	auto *edges = obs_properties_create();
+	slider(edges, "spill_strength", "SmartKey.Spill", 0, 100, 1, "%");
+	slider(edges, "choke", "SmartKey.Choke", -4, 4, 0.1, " px");
+	slider(edges, "feather", "SmartKey.Feather", 0, 4, 0.1, " px");
+	slider(edges, "light_wrap", "SmartKey.LightWrap", 0, 100, 1, "%");
+	auto *background = obs_properties_add_list(edges, "background_source", obs_module_text("SmartKey.Background"),
+						   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(background, obs_module_text("SmartKey.Background.None"), "");
+	struct List {
+		obs_property_t *property;
+		obs_source_t *parent;
+	} list{background, self ? obs_filter_get_parent(self->source()) : nullptr};
+	const auto add = [](void *private_data, obs_source_t *source) {
+		auto &into = *static_cast<List *>(private_data);
+		if (source != into.parent && (obs_source_get_output_flags(source) & OBS_SOURCE_VIDEO) &&
+		    !obs_source_removed(source))
+			obs_property_list_add_string(into.property, obs_source_get_name(source),
+						     obs_source_get_uuid(source));
+		return true;
+	};
+	obs_enum_sources(add, &list);
+	obs_enum_scenes(add, &list);
+	set_tip(background, obs_module_text("SmartKey.Background.Tip"));
+	obs_properties_add_group(props, "edges_group", obs_module_text("SmartKey.EdgesGroup"), OBS_GROUP_NORMAL, edges);
+
+	auto *crop = obs_properties_create();
+	slider(crop, "crop_left", "SmartKey.CropLeft", 0, 100, 0.1, "%");
+	slider(crop, "crop_right", "SmartKey.CropRight", 0, 100, 0.1, "%");
+	slider(crop, "crop_top", "SmartKey.CropTop", 0, 100, 0.1, "%");
+	slider(crop, "crop_bottom", "SmartKey.CropBottom", 0, 100, 0.1, "%");
+	obs_properties_add_group(props, "crop_group", obs_module_text("SmartKey.CropGroup"), OBS_GROUP_NORMAL, crop);
+	auto *view = obs_properties_add_list(props, "view_mode", obs_module_text("SmartKey.View"), OBS_COMBO_TYPE_LIST,
+					     OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Final"), int(ViewMode::Final));
+	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Matte"), int(ViewMode::Matte));
+	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Spill"), int(ViewMode::Spill));
+	set_tip(view, obs_module_text("SmartKey.View.Tip"));
+	add_help_line(props, obs_module_text("SmartKey.Help"));
+	return props;
+}
+
+void get_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_int(settings, "color_mode", int(ColorMode::Automatic));
+	obs_data_set_default_int(settings, "key_color", 0xff00ff00u);
+	obs_data_set_default_bool(settings, "continuous", false);
+	obs_data_set_default_int(settings, "sample_every", 12);
+	obs_data_set_default_double(settings, "similarity", 10.0);
+	obs_data_set_default_double(settings, "smoothness", 8.0);
+	obs_data_set_default_double(settings, "luma_tolerance", 100.0);
+	obs_data_set_default_double(settings, "spill_strength", 65.0);
+	obs_data_set_default_double(settings, "choke", 0.0);
+	obs_data_set_default_double(settings, "feather", 1.0);
+	obs_data_set_default_double(settings, "light_wrap", 0.0);
+	obs_data_set_default_double(settings, "matte_gamma", 1.0);
+	obs_data_set_default_double(settings, "matte_contrast", 1.0);
+	for (const char *side : {"crop_left", "crop_right", "crop_top", "crop_bottom"})
+		obs_data_set_default_double(settings, side, 0.0);
+	obs_data_set_default_string(settings, "background_source", "");
+	obs_data_set_default_int(settings, "view_mode", int(ViewMode::Final));
+}
+
+} // namespace
+
+void register_smart_key()
+{
+	obs_source_info info = {};
+	info.id = kSmartKeyId;
+	info.type = OBS_SOURCE_TYPE_FILTER;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB;
+	info.get_name = [](void *) {
+		return obs_module_text("SmartKey.Name");
+	};
+	info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {
+		return new SmartKey(settings, source);
+	};
+	info.destroy = [](void *data) {
+		delete static_cast<SmartKey *>(data);
+	};
+	info.update = [](void *data, obs_data_t *settings) {
+		static_cast<SmartKey *>(data)->update(settings);
+	};
+	info.video_tick = [](void *data, float seconds) {
+		static_cast<SmartKey *>(data)->tick(seconds);
+	};
+	info.video_render = [](void *data, gs_effect_t *) {
+		static_cast<SmartKey *>(data)->render();
+	};
+	info.get_properties = get_properties;
+	info.get_defaults = get_defaults;
+	register_timed(&info);
+}
+
+} // namespace stagekit

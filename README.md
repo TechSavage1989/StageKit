@@ -27,6 +27,8 @@ from hotkeys, or from the Stream Deck OBS Studio plugin's *Filter* and *Source* 
 
 - **Blur** (filter): blurs a source in and out smoothly. Seven types: Gaussian, Dual Kawase, Box,
   Pixelate (in seven cell shapes), Radial, Motion and Temporal.
+- **StageKit Smart Key** (source filter): automatically samples a coloured screen, removes it with a
+  shadow-tolerant matte, and cleans spill and edges. [Set up Smart Key](#stagekit-smart-key)
 - **Countdown Timer** (source): count down for a duration or to a date and time, or count up. Control the on-stream source or a private timer in the StageKit Timer dock. [Set up a timer](#countdown-timer)
 - **Ambient Background** (source): a soft, drifting backdrop built from an image or another source,
   optionally tinted by whatever capture is live.
@@ -190,6 +192,7 @@ thing in its window or group. Controls that do nothing in the current choice are
 | What you want to do | Tool to use |
 | --- | --- |
 | Blur one source or several sources in the current scene | [Blur](#blur) or [Scene Blur](#scene-blur) |
+| Remove a green, blue or other coloured screen from a camera | [StageKit Smart Key](#stagekit-smart-key) |
 | Round, cut or soften an edge on one source or across a scene | [Corners & Edges](#corners--edges) or [Scene Corners](#scene-corners) |
 | Draw a shadow, glow or outline, including an animated outline | [Shadow, Glow & Outline](#shadow-glow--outline) or [Scene Shadow](#scene-shadow) |
 | Build a background from a pattern, image or live source | [Ambient Background](#ambient-background) |
@@ -1859,6 +1862,71 @@ uses a filter any more (the scene filter was deleted), the filter shows nothing 
 When two scenes' Scene Standby filters cover the same source, its filter follows the one it names, and the
 other takes it over if that one is removed.
 <!-- ==== end scene-filters:standby-corners (Scene Standby) ==== -->
+
+### StageKit Smart Key
+
+Add **Source Filter: Smart Key (StageKit)** to the camera or video source's **Effect Filters**.
+Automatic mode looks for the dominant coloured screen, giving extra weight to the frame borders.
+It holds the first confident result. **Auto-detect** samples again; **Follow lighting changes**
+continuously tracks slow changes with smoothing. No model download or additional runtime is needed.
+
+**Quick start**
+
+1. Keep some screen visible on at least two sides of the source and start with **Automatic**.
+   If detection cannot find a clear screen, choose **Manual** and pick its colour, or adjust
+   **Garbage matte crop** to exclude objects outside the screen before pressing **Auto-detect**.
+2. Switch **View mode** to **Matte**. The background should be black and the subject white.
+   Raise **Similarity** only enough to remove screen wrinkles and uneven colour. Keep
+   **Luma tolerance** at 100% initially so darker screen patches also disappear.
+3. Adjust **Smoothness** for hair and motion edges. Start with the default one-pixel
+   **Edge feather**. A small positive **Choke / expand** can remove a remaining fringe;
+   a negative value restores coverage at thin edges.
+4. Return to **Final** and adjust **Spill strength**. Use **Spill only** to see the correction
+   amplified against black. If the subject loses colour, lower the strength or similarity.
+5. For light wrap, select the actual background in **Wrap background** and raise **Light wrap**
+   slightly. A background-only scene can contain multiple layers. Keep the keyed camera outside
+   that scene. Wrap follows normalized source coordinates, so a transformed camera may need a
+   separate background composition that matches its framing.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Key colour mode | Automatic | Detect once and hold, or use the Manual colour picker. |
+| Key colour | Green | Screen colour in Manual mode; Auto-detect can fill it from the current frame. |
+| Auto-detect | Button | Request a new confident sample in either mode. In Manual mode it also saves the detected picker colour. |
+| Follow lighting changes | Off | Smoothly follow gradual lighting drift. Ambiguous samples and large hue changes are ignored. |
+| Sample every N frames | 12 | Request a 96 by 54 sample at this interval. Busy GPU samples are skipped. |
+| Similarity | 10% | Width of the fully removed colour range in normalized Rec.709 chroma. Higher values remove more. |
+| Smoothness | 8% | Soft transition outside that range. Higher values retain more partially transparent coverage. |
+| Luma tolerance | 100% | Separate brightness protection. Lower values keep pixels whose brightness differs from the key; 100% allows screen shadows to key out. |
+| Spill strength | 65% | Reduce the cast towards any selected key hue, balancing RGB to retain brightness and protecting warm skin-like colours. |
+| Choke / expand | 0 px | Positive values shrink the matte; negative values expand it. Range: -4 to 4 source pixels. |
+| Edge feather | 1 px | Small separable alpha blur. Range: 0 to 4 source pixels. |
+| Light wrap | 0% | Blend the selected background into keyed boundary pixels without changing alpha. |
+| Wrap background | (none) | Background source or background-only scene used for wrap. Self references and scenes containing the camera are rejected. |
+| Matte gamma | 1 | Above 1 increases partial coverage; below 1 reduces it. |
+| Matte contrast | 1 | Above 1 pushes coverage towards black and white. Below 1 lifts transparent areas and can bring the screen back. |
+| Crop left / Crop right / Crop top / Crop bottom | 0% | Garbage matte percentages, applied last. Crops do not resize the source; opposite crops that meet remove it completely. |
+| View mode | Final | Final output, a black/white Matte, or the amplified colour correction in Spill only. |
+
+**What to expect.** The matte compares brightness-normalized YCbCr chroma rather than RGB distance,
+so a shadow on a coloured screen stays close to the lit screen colour. All full-resolution image
+processing runs in isolated GPU effects. Three staging slots use GPU completion checks before
+readback; a worker analyzes only the small thumbnail. The default drawing uses input capture,
+matte generation, horizontal feather and final composition with vertical feather. Choke/expand
+adds two passes, and optional wrap also draws the selected background at low resolution.
+
+**Limits.** This is a chroma keyer, not AI segmentation. Clothing or objects that match the screen,
+severe compression, missing hair detail, and fully black screen shadows cannot be reconstructed.
+Automatic detection needs a dominant coloured screen on at least two borders; neutral screens
+require Manual mode and careful luma tuning. Skin protection is a colour heuristic, not a face
+detector. Work is performed in SDR Rec.709/sRGB; HDR input follows OBS's SDR filter conversion.
+OBS does not expose the already-composited scene background to a source filter, so wrap requires
+the explicit background selection. There is no claim of measured superiority over every built-in
+keyer or of sub-1 ms performance on an untested GPU. The performance target requires hardware
+measurement at the intended resolution, including any chosen background source.
+
+The matte-provider interface in src/key/matte-provider.hpp leaves room for an optional future
+segmenter. Phase one includes no AI model, runtime or AI feature switch.
 
 ### Blur
 

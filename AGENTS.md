@@ -508,6 +508,32 @@ notice and the confirmation are what there is. This is recorded in the handoff.
 Root files are limited to `scripts/root-allowlist.txt`. `buildspec.json`, `CMakeLists.txt`,
 `CMakePresets.json`, `.clang-format` and `.gersemirc` must stay at the root for the template's tooling.
 
+## Smart Key source filter
+
+Smart Key lives in src/key and data/effects/stagekit-smart-key.effect. Keep its effect isolated so
+compilation failures cannot disable older filters. Register stagekit_smart_key through register_timed
+before load_components. All input draws still use draw_filter_input afresh, with both linear-sRGB
+mode and framebuffer-sRGB disabled only inside a restoring scope: dividing encoded linear-premultiplied
+RGB by alpha corrupts translucent edges. Final composition converts straight RGB to the caller's
+colour mode before premultiplying. Preserve the incoming source alpha after matte edge controls.
+
+ReadbackFence supplements gs_stagesurface with D3D11 event queries or zero-timeout GL sync checks.
+Never map a pending staging copy, spin, wait for a GPU query, or move graphics calls onto the detector
+worker. Every adapter must be destroyed inside a graphics context. Generation tags discard old samples
+after mode, colour, crop, dimensions or explicit detection changes. The worker only owns copied RGBA.
+
+Light wrap takes an explicit background-only source/scene, with weak ownership and balanced showing/
+active references. Filters do not own their parent's show_refs, so add_active_child alone does not keep
+a background active. Reject self/parent/ancestor references and retain the rendering reentry guard.
+Compute the wrap boundary from keyed coverage before multiplying source alpha, so a uniformly
+translucent foreground is not treated as an edge. Never sample the in-flight scene render target.
+
+Keep smart-key-math.hpp and the effect's normalized Rec.709/luma/spill equations in sync. The scalar
+test runs without OBS; tests/smart-key-test.hpp runs the actual effect through both the native and
+Windows frontend fixtures, including float surfaces, source alpha, two different same-frame draws,
+automatic sampling and wrap. STAGEKIT_TEST_ONLY_SMART_KEY selects that shared fixture. The matte-provider
+interface has no model dependency. Software-renderer validation is not a hardware timing claim.
+
 ## Build and test
 
 Linux (needs `libobs-dev`, `qt6-base-dev`, `obs-studio`, `xvfb`, Python Pillow):
