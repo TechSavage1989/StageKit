@@ -1870,6 +1870,11 @@ Automatic mode looks for the dominant coloured screen, giving extra weight to th
 It holds the first confident result. **Auto-detect** samples again; **Follow lighting changes**
 continuously tracks slow changes with smoothing. No model download or additional runtime is needed.
 
+![Smart Key synthetic input, keyed result, alpha matte, spill view, feather and blue screen](docs/images/smart-key.png)
+
+Synthetic frames rendered by the actual OBS effect on Direct3D 11. The checks also exercise
+OpenGL, existing source transparency, changing input, auto detection and background light wrap.
+
 **Quick start**
 
 1. Keep some screen visible on at least two sides of the source and start with **Automatic**.

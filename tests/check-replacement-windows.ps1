@@ -96,6 +96,7 @@ try {
         stagekit_countdown = 'stagekit'
         stagekit_scene_fit = 'stagekit'
         stagekit_scene_controller = 'stagekit'
+        stagekit_smart_key = 'stagekit'
         stagekit_morph = 'stagekit'
         stagekit_gaussian_blur = 'stagekit'
         stagekit_port_obs_composite_blur = 'stagekit-port-composite'

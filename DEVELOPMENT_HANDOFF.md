@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Version | 0.1.0 (in `buildspec.json`). First pre-release is `0.1.0-beta1` |
 | Repository | https://github.com/TechSavage1989/StageKit (public; visibility verified, not changed) |
 | Default branch | `main`, which holds all work so far (pull request #1, merged 2026-11-12) |
-| Working branch | feat/views-compact-image-buttons for beta258. Beta257 was published from PR279 and verified. The pending change adds square image-only buttons and reduces the slider minimum to 24 pixels. Preserve labeled buttons by default and require exact-head Windows frontend, real restart, package identity and a real image-only screenshot before merge and release. |
+| Working branch | feat/smart-key, PR #287. Smart Key implementation and beta265 release notes are prepared. Windows, macOS and Linux builds and the Windows/Linux OBS functional checks passed on be3e7acc; the final documentation and fixture cleanup commit repeats the required checks. |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
 | Gate | Checks passed |
@@ -43,10 +43,26 @@ the complete plugin, replacement test, frontend probe and scalar-test executable
 new warnings. Local scalar validation passes 64 checks plus 10,000 RGB/key pairs, ASan and UBSan.
 LeakSanitizer was unavailable under the supervised local process environment. Local graphics execution
 was unavailable because Xvfb could not create its sockets; compilation is not shader runtime proof.
-The shared actual-GPU fixture is integrated into Linux native and Windows frontend validation;
-STAGEKIT_TEST_ONLY_SMART_KEY selects it and writes a synthetic output contact sheet. Cross-platform
-builds and runtime results must be recorded below when they complete. Do not claim sub-1 ms timing
-or superiority over OBS's built-ins without a controlled hardware/video comparison.
+The shared actual-effect fixture is integrated into Linux native and Windows frontend validation;
+STAGEKIT_TEST_ONLY_SMART_KEY selects it and writes a synthetic output contact sheet. The Direct3D
+capture in docs/images/smart-key.png comes from the real Windows fixture, not a mockup.
+
+CI at be3e7acc passed Windows, macOS universal and Ubuntu package builds with no new compiler warnings
+([build run](https://github.com/TechSavage1989/StageKit/actions/runs/46468584811)). The full OpenGL
+renderer, fresh Linux OBS frontend and Windows OBS 32.2.2 frontend also passed, including manual
+Auto-detect/persistence, continuous detection, source/scene alpha, cleanup controls, wrap reference
+lifetimes, Windows quiet-render diagnostics and restart checks
+([runtime run](https://github.com/TechSavage1989/StageKit/actions/runs/46468584675)). These use Linux
+llvmpipe and Windows Microsoft Basic Render Driver. They verify shader execution and correctness,
+not a physical GPU's frame cost. Do not claim sub-1 ms timing or superiority over OBS's built-ins
+without a controlled hardware/video comparison. macOS has build coverage; its OBS runtime was not
+available here.
+
+The first runtime pass exposed a sampling cadence bug: exact frame-modulo slots can be missed
+forever by intermittently drawn sources. Sampling now waits for elapsed ticks, then submits on
+the next available draw. The full Linux frontend suite already took about 115 of its 120-second
+watchdog before Smart Key; its bounded watchdog is now 180 seconds with all existing assertions
+retained. Temporary public test scenes are removed from their canvas before being released.
 
 Known limits: matching subject/screen colour cannot be recovered; auto requires coloured screen on
 two borders; warm skin protection is heuristic; processing is SDR; source-filter APIs do not expose

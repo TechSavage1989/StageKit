@@ -547,6 +547,7 @@ inline void check_background_cycles(QStringList &issues, Fixture &fixture)
 		configure(fixture.filter, [&](obs_data_t *d) {
 			obs_data_set_string(d, "background_source", obs_source_get_uuid(other));
 		});
+		obs_source_remove(obs_scene_get_source(container));
 		obs_scene_release(container);
 	}
 	obs_source_inc_showing(other);
@@ -819,6 +820,7 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 		expect(issues, capture(fixture.source) == no_background,
 		       "a background scene containing the filtered camera is safely ignored");
 		configure(fixture.filter, [](obs_data_t *d) { obs_data_set_string(d, "background_source", ""); });
+		obs_source_remove(obs_scene_get_source(scene));
 		obs_scene_release(scene);
 	}
 	obs_data_t *back_settings = obs_data_create();
