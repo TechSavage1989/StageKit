@@ -1,0 +1,214 @@
+// StageKit Smart Key. Keep the colour math in sync with smart-key-math.hpp.
+// Captured colour textures are sRGB-encoded, linear-premultiplied RGBA. Sample
+// them as sRGB, unpremultiply in linear light, then convert to non-linear RGB
+// for Rec.709 keying. Matte textures and sampling-worker thumbnails are raw.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d matte_image;
+uniform texture2d background_image;
+uniform float3 key_rgb;
+uniform float4 thresholds; // similarity, smoothness, independent luma tolerance, spill
+uniform float2 texel;
+uniform float2 axis;
+uniform float choke;
+uniform float feather;
+uniform float2 matte_curve; // gamma, contrast
+uniform float4 crop; // left, top, right, bottom, as fractions
+uniform float light_wrap;
+uniform int view_mode;
+uniform bool output_linear;
+
+sampler_state linearClamp {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = v_in.uv;
+	return vert_out;
+}
+
+float luma(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float2 raw_chroma(float3 c)
+{
+	float y = luma(c);
+	return float2((c.b - y) / 1.8556, (c.r - y) / 1.5748);
+}
+
+float2 chroma(float3 c)
+{
+	// An exposure change scales CbCr and the RGB sum together. Normalization
+	// keeps screen shadows close to their lit colour, with a floor for black noise.
+	return raw_chroma(c) / max(c.r + c.g + c.b, 0.06);
+}
+
+float3 straight_color(float4 c)
+{
+	float3 value = saturate(c.rgb / max(c.a, 0.00001));
+	float3 low = 12.92 * value;
+	float3 high = 1.055 * pow(value, float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+	return lerp(low, high, step(float3(0.0031308, 0.0031308, 0.0031308), value));
+}
+
+float4 PSMatte(VertData v_in) : TARGET
+{
+	float3 c = straight_color(image.Sample(linearClamp, v_in.uv));
+	float width = max(thresholds.y, 0.0001);
+	float distance = length(chroma(c) - chroma(key_rgb));
+	float colour_alpha = smoothstep(thresholds.x, thresholds.x + width, distance);
+	// Luma protects foreground only when requested. It does not inflate chroma
+	// distance or leave holes in a shaded screen at the default tolerance of 1.
+	float luma_alpha = smoothstep(thresholds.z, thresholds.z + width, abs(luma(c) - luma(key_rgb)));
+	float a = max(colour_alpha, luma_alpha);
+	return float4(a, a, a, 1.0);
+}
+
+float4 PSMorphology(VertData v_in) : TARGET
+{
+	float center = image.Sample(linearClamp, v_in.uv).r;
+	float inner = center;
+	float outer = center;
+	float radius = abs(choke);
+	float whole = floor(radius);
+	// A bounded separable min/max filter; interpolating the last shell gives
+	// meaningful fractional-pixel controls without alpha threshold tricks.
+	for (int i = 1; i <= 4; ++i) {
+		if (float(i) > ceil(radius))
+			break;
+		float2 offset = axis * texel * float(i);
+		float a = image.SampleLevel(linearClamp, v_in.uv - offset, 0).r;
+		float b = image.SampleLevel(linearClamp, v_in.uv + offset, 0).r;
+		outer = choke >= 0.0 ? min(outer, min(a, b)) : max(outer, max(a, b));
+		if (float(i) <= whole)
+			inner = outer;
+	}
+	float a = lerp(inner, outer, radius - whole);
+	return float4(a, a, a, 1.0);
+}
+
+float4 PSFeather(VertData v_in) : TARGET
+{
+	float2 d = axis * texel * feather * 0.5;
+	float a = image.Sample(linearClamp, v_in.uv).r * 0.375;
+	a += (image.Sample(linearClamp, v_in.uv - d).r + image.Sample(linearClamp, v_in.uv + d).r) * 0.25;
+	a += (image.Sample(linearClamp, v_in.uv - d * 2.0).r + image.Sample(linearClamp, v_in.uv + d * 2.0).r) * 0.0625;
+	return float4(a, a, a, 1.0);
+}
+
+float alpha_at(float2 uv)
+{
+	if (feather <= 0.0)
+		return matte_image.Sample(linearClamp, uv).r;
+	// The vertical half is fused with final composition, saving a full-size pass.
+	float2 d = float2(0.0, texel.y * feather * 0.5);
+	float a = matte_image.Sample(linearClamp, uv).r * 0.375;
+	a += (matte_image.Sample(linearClamp, uv - d).r + matte_image.Sample(linearClamp, uv + d).r) * 0.25;
+	a += (matte_image.Sample(linearClamp, uv - d * 2.0).r + matte_image.Sample(linearClamp, uv + d * 2.0).r) * 0.0625;
+	return a;
+}
+
+float gamut_room(float value, float direction)
+{
+	if (direction > 0.00001)
+		return value / direction;
+	if (direction < -0.00001)
+		return (1.0 - value) / -direction;
+	return 100000.0;
+}
+
+float3 despill(float3 color)
+{
+	float2 key = raw_chroma(key_rgb);
+	float key_length = length(key);
+	if (key_length <= 0.0001 || thresholds.w <= 0.0)
+		return color;
+	float2 direction = key / key_length;
+	float2 cc = raw_chroma(color);
+	float projection = max(dot(cc, direction), 0.0);
+	float alignment = smoothstep(0.15, 0.85, projection / max(length(cc), 0.0001));
+	float2 n = chroma(color);
+	// A soft warm-hue guard preserves plausible skin chroma. This is colour
+	// protection, not person segmentation; matching clothes cannot be recovered.
+	float skin = smoothstep(0.01, 0.055, n.y) * (1.0 - smoothstep(0.16, 0.22, n.y));
+	skin *= smoothstep(-0.20, -0.12, n.x) * (1.0 - smoothstep(-0.015, 0.02, n.x));
+	float amount = saturate(thresholds.w) * projection * alignment * (1.0 - 0.90 * skin);
+	// Remove only the positive component towards the key hue. Inverse CbCr
+	// balances all RGB channels while keeping Y' fixed, for any saturated key.
+	float3 change = float3(1.5748 * direction.y,
+		-0.187324273 * direction.x - 0.468124273 * direction.y, 1.8556 * direction.x);
+	amount = max(0.0, min(amount, min(gamut_room(color.r, change.r),
+		min(gamut_room(color.g, change.g), gamut_room(color.b, change.b)))));
+	return saturate(color - amount * change);
+}
+
+float3 to_linear(float3 c)
+{
+	float3 low = c / 12.92;
+	float3 high = pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), float3(2.4, 2.4, 2.4));
+	return lerp(low, high, step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+float4 PSFinal(VertData v_in) : TARGET
+{
+	float4 source_pixel = image.Sample(linearClamp, v_in.uv);
+	float3 original = straight_color(source_pixel);
+	float a = saturate(alpha_at(v_in.uv));
+	a = saturate((pow(a, 1.0 / max(matte_curve.x, 0.01)) - 0.5) * matte_curve.y + 0.5);
+	float keyed_coverage = a;
+	// Crop is last so feather/expansion can never leak outside the kept area.
+	float keep = step(crop.x, v_in.uv.x) * step(crop.y, v_in.uv.y);
+	keep *= (1.0 - step(1.0 - crop.z, v_in.uv.x)) * (1.0 - step(1.0 - crop.w, v_in.uv.y));
+	a *= source_pixel.a * keep;
+	float3 color = despill(original);
+	if (view_mode == 1) {
+		color = float3(a, a, a);
+		a = 1.0;
+	} else if (view_mode == 2) {
+		color = saturate(abs(original - color) * 4.0) * source_pixel.a * keep;
+		a = 1.0;
+	} else if (light_wrap > 0.0) {
+		float4 bg = background_image.Sample(linearClamp, v_in.uv);
+		// Only a narrow translucent boundary receives background light. The
+		// selected background-only scene is sampled, never the in-flight target.
+		float edge = 4.0 * keyed_coverage * (1.0 - keyed_coverage);
+		color = lerp(color, straight_color(bg), light_wrap * edge * bg.a);
+	}
+	if (output_linear)
+		color = to_linear(color);
+	// OBS composites premultiplied colour. Existing source transparency must
+	// survive keying, including expansion and diagnostic-independent output.
+	return float4(color * a, a);
+}
+
+float4 PSSample(VertData v_in) : TARGET
+{
+	// Downsampling stays on the GPU. Four taps avoid a single camera pixel or
+	// compression edge deciding a histogram bin. Preserve premultiplied alpha.
+	float2 d = texel * 0.25;
+	float4 mean = (image.Sample(linearClamp, v_in.uv + float2(-d.x, -d.y)) +
+		image.Sample(linearClamp, v_in.uv + float2(d.x, -d.y)) +
+		image.Sample(linearClamp, v_in.uv + float2(-d.x, d.y)) +
+		image.Sample(linearClamp, v_in.uv + float2(d.x, d.y))) * 0.25;
+	// The worker's RGBA8 contract is non-linear premultiplied, unlike capture.
+	return float4(straight_color(mean) * mean.a, mean.a);
+}
+
+technique Matte { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMatte(v_in); } }
+technique Morphology { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMorphology(v_in); } }
+technique Feather { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeather(v_in); } }
+technique Final { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFinal(v_in); } }
+technique Sample { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSSample(v_in); } }

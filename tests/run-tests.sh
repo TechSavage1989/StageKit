@@ -21,6 +21,11 @@ if [ "$build_exit" -ne 0 ]; then
   exit "$build_exit"
 fi
 mkdir -p "$out/game" "$out/title"
+"$root/build-tests/tests/stagekit-smart-key-math-test"
+mkdir -p "$out/smart-key"
+STAGEKIT_TEST_ONLY_SMART_KEY=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+  "$root/build-tests/tests/stagekit-replacement-test" "$root/build-tests/stagekit.so" "$root/data" \
+  "$out/test-game.png" "$out/smart-key"
 python3 "$root/tests/make-test-image.py" "$out"
 export QT_QPA_PLATFORM=offscreen
 for kind in game title; do

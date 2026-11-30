@@ -36,6 +36,8 @@ on:
       - 'src/placement/visibility-link.*'
       - 'src/capture/app-capture.cpp'
       - 'src/frame/**'
+      - 'src/key/**'
+      - 'tests/smart-key*'
       - 'src/api/vendor-api.cpp'
       - 'src/common/item-transition.*'
       - 'src/placement/show-in-scenes.*'
@@ -71,6 +73,10 @@ jobs:
         run: |
           c++ -std=c++17 -O2 tests/alpha-bounds-test.cpp -o "$RUNNER_TEMP/alpha-bounds"
           "$RUNNER_TEMP/alpha-bounds"
+      - name: Check Smart Key synthetic math
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/smart-key-math-test.cpp -o "$RUNNER_TEMP/smart-key-math"
+          "$RUNNER_TEMP/smart-key-math"
       - name: Install OBS development files
         run: |
           set -euo pipefail
@@ -163,6 +169,7 @@ jobs:
             build-ports/filter-results/auto-frame-detection.png
             build-ports/filter-results/auto-frame-scopes.png
             build-ports/filter-results/window-morph.png
+            build-ports/filter-results/smart-key.png
             build-ports/filter-results/render.log
   windows:
     name: Windows OBS 32.2.2 frontend
@@ -187,6 +194,7 @@ jobs:
           if (!$probe) { throw 'Missing test probe.' }
           New-Item -ItemType Directory -Path build_x64/frontend-results -Force | Out-Null
           $env:STAGEKIT_AUTO_FRAME_CAPTURE = Join-Path $PWD 'build_x64/frontend-results/auto-frame-detection.png'
+          $env:STAGEKIT_SMART_KEY_CAPTURE = Join-Path $PWD 'build_x64/frontend-results/smart-key.png'
           $env:STAGEKIT_VIEWS_CAPTURE = Join-Path $PWD 'build_x64/frontend-results/stagekit-views.png'
           ./tests/check-replacement-windows.ps1 -PackageDirectory release/RelWithDebInfo/stagekit -ProbePath $probe.FullName -ResultDirectory build_x64/frontend-results
       - uses: actions/upload-artifact@v4

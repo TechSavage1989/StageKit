@@ -38,6 +38,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "controller/views-dock.hpp"
 #include "dock/stagekit-dock.hpp"
 #include "frame/auto-frame.hpp"
+#include "key/smart-key.hpp"
 #include "placement/fit-item.hpp"
 #include "placement/place-item.hpp"
 #include "placement/scene-tools.hpp"
@@ -146,6 +147,7 @@ bool obs_module_load(void)
 	stagekit::register_ambient_background();
 	stagekit::register_shadow_backdrop();
 	stagekit::register_corners();
+	stagekit::register_smart_key();
 	stagekit::loading_watch_start();
 	stagekit::register_standby();
 	stagekit::register_show_in_scenes();
