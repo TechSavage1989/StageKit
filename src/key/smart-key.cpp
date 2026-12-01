@@ -43,10 +43,15 @@ namespace key = smart_key;
 constexpr uint32_t kSampleWidth = 96, kSampleHeight = 54;
 constexpr size_t kSampleBytes = size_t(kSampleWidth) * kSampleHeight * 4;
 constexpr size_t kReadbackSlots = 3;
+// The screen colour map for Even out uneven lighting: one cell per 1/32 of the
+// width and 1/18 of the height, small enough to cost nothing next to the matte.
+constexpr uint32_t kPlateWidth = 32, kPlateHeight = 18;
+// How quickly the map follows a change of light, in seconds (most of the way).
+constexpr float kPlateFollowSeconds = 0.3f;
 
 // Saved enum values: append only.
 enum class ColorMode { Automatic = 0, Manual = 1 };
-enum class ViewMode { Final = 0, Matte = 1, Spill = 2 };
+enum class ViewMode { Final = 0, Matte = 1, Spill = 2, Plate = 3 };
 
 float number(obs_data_t *data, const char *name, float fallback, float low, float high)
 {
@@ -72,7 +77,7 @@ struct Settings {
 	key::Crop crop;
 	ColorMode mode = ColorMode::Automatic;
 	ViewMode view = ViewMode::Final;
-	bool continuous = false;
+	bool continuous = false, even_light = false;
 	float choke = 0.0f, feather = 1.0f, wrap = 0.0f;
 	int sample_every = 12;
 	uint32_t manual_color = 0xff00ff00u;
@@ -88,6 +93,14 @@ struct Effect {
 	gs_eparam_t *thresholds = nullptr, *texel = nullptr, *axis = nullptr, *choke = nullptr;
 	gs_eparam_t *feather = nullptr, *curve = nullptr, *crop = nullptr, *wrap = nullptr;
 	gs_eparam_t *view = nullptr, *output_linear = nullptr;
+	gs_eparam_t *plate = nullptr, *plate_on = nullptr, *cell = nullptr, *mix_rate = nullptr;
+	// The screen colour map every pass that judges a pixel reads. Without one
+	// (Even out uneven lighting off) a texture of its own stands in and plate_on
+	// is 0, so each pixel is judged against the one key colour exactly as before.
+	// Never the input itself: on OpenGL, sRGB decoding is a state of the texture,
+	// and the same texture bound raw here would read the input undecoded too.
+	gs_texture_t *plate_texture = nullptr, *stand_in = nullptr;
+	bool plate_enabled = false;
 
 	bool load()
 	{
@@ -114,11 +127,16 @@ struct Effect {
 		wrap = gs_effect_get_param_by_name(effect, "light_wrap");
 		view = gs_effect_get_param_by_name(effect, "view_mode");
 		output_linear = gs_effect_get_param_by_name(effect, "output_linear");
-		for (const char *name : {"Matte", "Morphology", "Feather", "Final", "Sample"})
+		plate = gs_effect_get_param_by_name(effect, "plate_image");
+		plate_on = gs_effect_get_param_by_name(effect, "plate_on");
+		cell = gs_effect_get_param_by_name(effect, "cell");
+		mix_rate = gs_effect_get_param_by_name(effect, "mix_rate");
+		for (const char *name :
+		     {"Matte", "Morphology", "Feather", "Final", "Sample", "Gather", "Fill", "Follow"})
 			if (!gs_effect_get_technique(effect, name))
 				return false;
 		return image && matte && background && key_rgb && thresholds && texel && axis && choke && feather &&
-		       curve && crop && wrap && view && output_linear;
+		       curve && crop && wrap && view && output_linear && plate && plate_on && cell && mix_rate;
 	}
 
 	void color(const key::KeySettings &s)
@@ -129,6 +147,8 @@ struct Effect {
 		vec4_set(&values, s.similarity, s.smoothness, s.luma_tolerance, s.spill);
 		gs_effect_set_vec3(key_rgb, &rgb);
 		gs_effect_set_vec4(thresholds, &values);
+		gs_effect_set_texture(plate, plate_texture ? plate_texture : stand_in);
+		gs_effect_set_float(plate_on, plate_enabled && plate_texture ? 1.0f : 0.0f);
 	}
 
 	void direction(uint32_t w, uint32_t h, float x, float y)
@@ -300,11 +320,18 @@ public:
 		update(settings);
 		obs_enter_graphics();
 		ready_ = effect_.load();
+		const uint8_t blank[4] = {0, 0, 0, 0};
+		const uint8_t *planes[] = {blank};
+		effect_.stand_in = gs_texture_create(1, 1, GS_RGBA, 1, planes, 0);
 		input_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 		thumbnail_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 		background_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 		for (auto &texture : scratch_)
 			texture = gs_texrender_create(GS_R16F, GS_ZS_NONE);
+		for (auto &texture : plates_)
+			texture = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		for (auto &texture : plate_work_)
+			texture = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 		if (ready_)
 			matte_ = std::make_unique<ChromaMatte>(effect_);
 		for (auto &slot : readbacks_) {
@@ -313,7 +340,8 @@ public:
 			if (slot.stage && slot.fence->supported())
 				auto_available_ = true;
 		}
-		ready_ = ready_ && input_ && thumbnail_ && background_ && scratch_[0] && scratch_[1];
+		ready_ = ready_ && effect_.stand_in && input_ && thumbnail_ && background_ && scratch_[0] &&
+			 scratch_[1] && plates_[0] && plates_[1] && plate_work_[0] && plate_work_[1];
 		obs_leave_graphics();
 		try {
 			detector_ = std::make_unique<Detector>();
@@ -330,7 +358,7 @@ public:
 		proc_handler_add(
 			obs_source_get_proc_handler(source_),
 			"void smart_key_probe(out bool ready, out bool detected, out float confidence, out int key_color, "
-			"out int issued, out int completed, out int pending, out int skipped, out int rejected)",
+			"out int issued, out int completed, out int pending, out int skipped, out int rejected, out int plates)",
 			[](void *data, calldata_t *call) { static_cast<SmartKey *>(data)->probe(call); }, this);
 	}
 
@@ -346,9 +374,14 @@ public:
 		matte_.reset();
 		for (auto *texture : scratch_)
 			gs_texrender_destroy(texture);
+		for (auto *texture : plates_)
+			gs_texrender_destroy(texture);
+		for (auto *texture : plate_work_)
+			gs_texrender_destroy(texture);
 		gs_texrender_destroy(background_);
 		gs_texrender_destroy(thumbnail_);
 		gs_texrender_destroy(input_);
+		gs_texture_destroy(effect_.stand_in);
 		gs_effect_destroy(effect_.effect);
 		obs_leave_graphics();
 	}
@@ -370,11 +403,12 @@ public:
 			   number(settings, "crop_top", 0.0f, 0.0f, 100.0f) * 0.01f,
 			   number(settings, "crop_bottom", 0.0f, 0.0f, 100.0f) * 0.01f};
 		s->continuous = obs_data_get_bool(settings, "continuous");
+		s->even_light = obs_data_get_bool(settings, "even_light");
 		s->choke = number(settings, "choke", 0.0f, -4.0f, 4.0f);
 		s->feather = number(settings, "feather", 1.0f, 0.0f, 4.0f);
 		s->wrap = number(settings, "light_wrap", 0.0f, 0.0f, 100.0f) * 0.01f;
 		s->sample_every = int(std::clamp(obs_data_get_int(settings, "sample_every"), 6LL, 120LL));
-		s->view = ViewMode(std::clamp(obs_data_get_int(settings, "view_mode"), 0LL, 2LL));
+		s->view = ViewMode(std::clamp(obs_data_get_int(settings, "view_mode"), 0LL, 3LL));
 		s->background = obs_data_get_string(settings, "background_source");
 		const auto previous = config();
 		const bool changed = !previous || s->mode != previous->mode ||
@@ -391,6 +425,7 @@ public:
 	void tick(float seconds)
 	{
 		++frame_;
+		tick_seconds_ = seconds;
 		const auto s = config();
 		synchronize(*s);
 		Detector::Result result;
@@ -488,6 +523,11 @@ public:
 			}
 			if (input) {
 				sample(input, *s);
+				gs_texture_t *plate = s->even_light ? update_plate(input, *s, math) : nullptr;
+				if (!s->even_light)
+					plate_valid_ = false;
+				effect_.plate_texture = plate;
+				effect_.plate_enabled = plate != nullptr;
 				alpha = matte_->render({input, w, h, math});
 			}
 			if (alpha && std::abs(s->choke) > 0.0001f) {
@@ -622,6 +662,69 @@ private:
 		available->crop = s.crop;
 		++pending_;
 		++issued_;
+	}
+
+	// The screen colour map, made once per OBS frame (Standby and Morph can draw
+	// one filter twice a frame; both draws use the same map). Gathered from the
+	// pixels that are clearly screen, judged against the map before so a screen
+	// whose colour drifts across it is learnt outward, filled in under the
+	// subject from round it, then followed over time. Made afresh when the key
+	// colour, the size or the settings change.
+	gs_texture_t *update_plate(gs_texture_t *input, const Settings &s, const key::KeySettings &math)
+	{
+		if (plate_frame_ == frame_ && plate_valid_)
+			return gs_texrender_get_texture(plates_[plate_current_]);
+		const float moved = std::abs(math.key.r - plate_key_.r) + std::abs(math.key.g - plate_key_.g) +
+				    std::abs(math.key.b - plate_key_.b);
+		if (plate_generation_ != generation_ || plate_revision_ != s.revision || moved > 0.15f)
+			plate_valid_ = false;
+		gs_texture_t *before = plate_valid_ ? gs_texrender_get_texture(plates_[plate_current_]) : nullptr;
+		vec2 cell;
+		vec2_set(&cell, 1.0f / float(kPlateWidth), 1.0f / float(kPlateHeight));
+
+		if (!begin_pass(plate_work_[0], kPlateWidth, kPlateHeight))
+			return nullptr;
+		gs_effect_set_texture_srgb(effect_.image, input);
+		effect_.plate_texture = before;
+		effect_.plate_enabled = before != nullptr;
+		effect_.color(math);
+		gs_effect_set_vec2(effect_.cell, &cell);
+		gs_texture_t *plate = end_pass(plate_work_[0], effect_, input, kPlateWidth, kPlateHeight, "Gather");
+
+		effect_.plate_enabled = false;
+		int into = 1;
+		for (float step : {1.0f, 2.0f, 4.0f, 8.0f}) {
+			if (!plate || !begin_pass(plate_work_[into], kPlateWidth, kPlateHeight))
+				return nullptr;
+			gs_effect_set_texture(effect_.image, plate);
+			effect_.plate_texture = plate;
+			effect_.color(math);
+			effect_.direction(kPlateWidth, kPlateHeight, 0.0f, 0.0f);
+			gs_effect_set_float(effect_.choke, step);
+			plate = end_pass(plate_work_[into], effect_, plate, kPlateWidth, kPlateHeight, "Fill");
+			into ^= 1;
+		}
+
+		const int next = plate_current_ ^ 1;
+		if (!plate || !begin_pass(plates_[next], kPlateWidth, kPlateHeight))
+			return nullptr;
+		const float seconds = std::clamp(tick_seconds_, 0.0f, 0.25f);
+		const float rate = before ? 1.0f - std::exp(-seconds / kPlateFollowSeconds) : 1.0f;
+		gs_effect_set_texture(effect_.image, plate);
+		effect_.plate_texture = before ? before : plate;
+		effect_.color(math);
+		gs_effect_set_float(effect_.mix_rate, rate);
+		gs_texture_t *followed = end_pass(plates_[next], effect_, plate, kPlateWidth, kPlateHeight, "Follow");
+		if (!followed)
+			return nullptr;
+		plate_current_ = next;
+		plate_frame_ = frame_;
+		plate_generation_ = generation_;
+		plate_revision_ = s.revision;
+		plate_key_ = math.key;
+		plate_valid_ = true;
+		++plates_made_;
+		return followed;
 	}
 
 	gs_texture_t *edge_pass(gs_texrender_t *into, gs_texture_t *input, uint32_t w, uint32_t h, const Settings &s,
@@ -770,6 +873,7 @@ private:
 		calldata_set_int(call, "pending", pending_);
 		calldata_set_int(call, "skipped", skipped_);
 		calldata_set_int(call, "rejected", rejected_);
+		calldata_set_int(call, "plates", plates_made_);
 	}
 
 	obs_source_t *source_;
@@ -778,12 +882,12 @@ private:
 	std::atomic<bool> ready_{false}, detected_{false}, auto_available_{false};
 	std::atomic<float> confidence_{0.0f};
 	std::atomic<uint32_t> active_color_{0xff00ff00u};
-	std::atomic<long long> issued_{0}, completed_{0}, pending_{0}, skipped_{0}, rejected_{0};
+	std::atomic<long long> issued_{0}, completed_{0}, pending_{0}, skipped_{0}, rejected_{0}, plates_made_{0};
 	Effect effect_;
 	std::unique_ptr<key::MatteProvider> matte_;
 	std::unique_ptr<Detector> detector_;
 	gs_texrender_t *input_ = nullptr, *thumbnail_ = nullptr, *background_ = nullptr;
-	std::array<gs_texrender_t *, 2> scratch_{};
+	std::array<gs_texrender_t *, 2> scratch_{}, plates_{}, plate_work_{};
 	std::array<Readback, kReadbackSlots> readbacks_;
 	key::TemporalKey temporal_;
 	uint64_t seen_revision_ = 0, seen_request_ = 0, generation_ = 0, frame_ = 0;
@@ -791,7 +895,11 @@ private:
 	uint32_t width_ = 0, height_ = 0;
 	uint32_t manual_commit_color_ = 0, previous_color_ = 0xff00ff00u;
 	ColorMode previous_mode_ = ColorMode::Automatic;
-	int phase_ = 0, background_countdown_ = 0;
+	int phase_ = 0, background_countdown_ = 0, plate_current_ = 0;
+	uint64_t plate_frame_ = UINT64_MAX, plate_generation_ = UINT64_MAX, plate_revision_ = UINT64_MAX;
+	key::Rgb plate_key_{};
+	float tick_seconds_ = 1.0f / 60.0f;
+	bool plate_valid_ = false;
 	bool forced_ = false, drawing_ = false;
 	bool background_showing_ = false, background_active_ = false;
 	obs_weak_source_t *background_source_ = nullptr;
@@ -857,6 +965,8 @@ obs_properties_t *get_properties(void *data)
 	slider(matte, "similarity", "SmartKey.Similarity", 0, 100, 0.1, "%");
 	slider(matte, "smoothness", "SmartKey.Smoothness", 0, 100, 0.1, "%");
 	slider(matte, "luma_tolerance", "SmartKey.LumaTolerance", 0, 100, 1, "%");
+	set_tip(obs_properties_add_bool(matte, "even_light", obs_module_text("SmartKey.EvenLight")),
+		obs_module_text("SmartKey.EvenLight.Tip"));
 	slider(matte, "matte_gamma", "SmartKey.Gamma", 0.1, 4, 0.01);
 	slider(matte, "matte_contrast", "SmartKey.Contrast", 0.1, 4, 0.01);
 	obs_properties_add_group(props, "matte_group", obs_module_text("SmartKey.MatteGroup"), OBS_GROUP_NORMAL, matte);
@@ -897,6 +1007,7 @@ obs_properties_t *get_properties(void *data)
 	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Final"), int(ViewMode::Final));
 	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Matte"), int(ViewMode::Matte));
 	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Spill"), int(ViewMode::Spill));
+	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Plate"), int(ViewMode::Plate));
 	set_tip(view, obs_module_text("SmartKey.View.Tip"));
 	add_help_line(props, obs_module_text("SmartKey.Help"));
 	return props;
@@ -907,6 +1018,7 @@ void get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "color_mode", int(ColorMode::Automatic));
 	obs_data_set_default_int(settings, "key_color", 0xff00ff00u);
 	obs_data_set_default_bool(settings, "continuous", false);
+	obs_data_set_default_bool(settings, "even_light", false);
 	obs_data_set_default_int(settings, "sample_every", 12);
 	obs_data_set_default_double(settings, "similarity", 10.0);
 	obs_data_set_default_double(settings, "smoothness", 8.0);

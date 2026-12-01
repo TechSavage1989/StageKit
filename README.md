@@ -1882,7 +1882,9 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
    **Garbage matte crop** to exclude objects outside the screen before pressing **Auto-detect**.
 2. Switch **View mode** to **Matte**. The background should be black and the subject white.
    Raise **Similarity** only enough to remove screen wrinkles and uneven colour. Keep
-   **Luma tolerance** at 100% initially so darker screen patches also disappear.
+   **Luma tolerance** at 100% initially so darker screen patches also disappear. If one side
+   of the screen is lit differently or a slightly different colour, tick **Even out uneven
+   lighting** before raising Similarity further.
 3. Adjust **Smoothness** for hair and motion edges. Start with the default one-pixel
    **Edge feather**. A small positive **Choke / expand** can remove a remaining fringe;
    a negative value restores coverage at thin edges.
@@ -1893,6 +1895,11 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
    that scene. Wrap follows normalized source coordinates, so a transformed camera may need a
    separate background composition that matches its framing.
 
+![Smart Key on an unevenly lit screen: input, one key colour, Even out uneven lighting, and the screen map](docs/images/smart-key-even.png)
+
+An unevenly lit screen keyed with one colour, then with **Even out uneven lighting**, and the
+**Screen map** view (OpenGL, from the same test fixture).
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Key colour mode | Automatic | Detect once and hold, or use the Manual colour picker. |
@@ -1902,6 +1909,7 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
 | Sample every N frames | 12 | Request a 96 by 54 sample at this interval. Busy GPU samples are skipped. |
 | Similarity | 10% | Width of the fully removed colour range in normalized Rec.709 chroma. Higher values remove more. |
 | Smoothness | 8% | Soft transition outside that range. Higher values retain more partially transparent coverage. |
+| Even out uneven lighting | Off | Learn the screen's own colour across the picture (a 32 by 18 map, filled in behind the subject from the screen around it and following changes of light), and judge each pixel and its spill against the screen's colour there. For screens lit unevenly or drifting in hue from side to side. |
 | Luma tolerance | 100% | Separate brightness protection. Lower values keep pixels whose brightness differs from the key; 100% allows screen shadows to key out. |
 | Spill strength | 65% | Reduce the cast towards any selected key hue, balancing RGB to retain brightness and protecting warm skin-like colours. |
 | Choke / expand | 0 px | Positive values shrink the matte; negative values expand it. Range: -4 to 4 source pixels. |
@@ -1911,14 +1919,15 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
 | Matte gamma | 1 | Above 1 increases partial coverage; below 1 reduces it. |
 | Matte contrast | 1 | Above 1 pushes coverage towards black and white. Below 1 lifts transparent areas and can bring the screen back. |
 | Crop left / Crop right / Crop top / Crop bottom | 0% | Garbage matte percentages, applied last. Crops do not resize the source; opposite crops that meet remove it completely. |
-| View mode | Final | Final output, a black/white Matte, or the amplified colour correction in Spill only. |
+| View mode | Final | Final output, a black/white Matte, the amplified colour correction in Spill only, or the Screen map each pixel is judged against. |
 
 **What to expect.** The matte compares brightness-normalized YCbCr chroma rather than RGB distance,
 so a shadow on a coloured screen stays close to the lit screen colour. All full-resolution image
 processing runs in isolated GPU effects. Three staging slots use GPU completion checks before
 readback; a worker analyzes only the small thumbnail. The default drawing uses input capture,
 matte generation, horizontal feather and final composition with vertical feather. Choke/expand
-adds two passes, and optional wrap also draws the selected background at low resolution.
+adds two passes, and optional wrap also draws the selected background at low resolution. Even out
+uneven lighting adds six passes over a 32 by 18 map, once per frame, and nothing read back.
 
 **Limits.** This is a chroma keyer, not AI segmentation. Clothing or objects that match the screen,
 severe compression, missing hair detail, and fully black screen shadows cannot be reconstructed.

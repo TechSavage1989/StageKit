@@ -542,6 +542,15 @@ Windows frontend fixtures, including float surfaces, source alpha, two different
 automatic sampling and wrap. STAGEKIT_TEST_ONLY_SMART_KEY selects that shared fixture. The matte-provider
 interface has no model dependency. Software-renderer validation is not a hardware timing claim.
 
+*Even out uneven lighting* (`even_light`, off as it comes; View mode 3, Screen map, appended) judges
+each pixel and its spill against a 32 by 18 map of the screen's own colour (`update_plate`: Gather,
+four Fill passes, Follow), made once per OBS frame and afresh on a new generation, settings revision
+or key colour. Off, `plate_on` is 0 and the output is exactly the shipped key. Bind a stand-in
+texture of its own for `plate_image`, never the input: on OpenGL sRGB decoding is a state of the
+texture, and binding the input raw there read the input undecoded in every pass (half the fixture
+failed). Gather and the map's trust are measured against the key itself (`screen_like`: hue and
+brightness-normalized strength), never the map, or the map creeps onto a pale subject.
+
 ## Build and test
 
 Linux (needs `libobs-dev`, `qt6-base-dev`, `obs-studio`, `xvfb`, Python Pillow):

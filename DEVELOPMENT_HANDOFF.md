@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Version | 0.1.0 (in `buildspec.json`). First pre-release is `0.1.0-beta1` |
 | Repository | https://github.com/TechSavage1989/StageKit (public; visibility verified, not changed) |
 | Default branch | `main`, which holds all work so far (pull request #1, merged 2026-11-12) |
-| Working branch | feat/smart-key, PR #287. Smart Key implementation and beta265 release notes are prepared. Windows, macOS and Linux builds and the Windows/Linux OBS functional checks passed on be3e7acc; the final documentation and fixture cleanup commit repeats the required checks. |
+| Working branch | claude/project-thread-w7abd4, PR #289: Smart Key *Even out uneven lighting* (beta266). |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
 | Gate | Checks passed |
@@ -23,7 +23,19 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | `SHADOW_FLICKER`, `SHADOW_EACH`, `TOOLTIPS` | 32, 13, 12 |
 | The other nineteen gates (the test program's waiting changed for all of them) | all passed |
 
-## Smart Key source filter (feature branch)
+## Smart Key: even out uneven lighting (beta266)
+
+`even_light` (off as it comes) adds a 32 by 18 map of the screen's own colour (`update_plate`:
+Gather, four Fill passes, Follow with a 0.3 s time constant), made once per OBS frame and reset
+on a new generation, settings revision or a key colour move. Matte and spill use `local_key`, the
+key mixed toward the map by its trust. View mode 3 shows the map. Off, `plate_on` is 0 and the
+output is the beta265 key exactly. A 1x1 stand-in texture is bound to `plate_image` when there is
+no map: binding the input there raw broke its sRGB decoding on OpenGL. Map samples and trust are
+gated by `screen_like` against the key itself, never the map, so it cannot creep onto a pale
+subject. Tested in the shared smart-key fixture (`check_even_light`, 56 of 56 on OpenGL; the
+Windows OBS frontend run passed on 3d941e5a). Not tried on a real camera.
+
+## Smart Key source filter (beta265)
 
 The new stagekit_smart_key source filter adds automatic or manual key colour, a border-weighted
 96 by 54 chroma histogram, confidence rejection, optional frame-rate-independent EMA tracking,
