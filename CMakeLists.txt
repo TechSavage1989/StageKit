@@ -87,6 +87,8 @@ target_sources(
     src/view/cropped-view.hpp
     src/zoom/ramp-zoom.cpp
     src/zoom/ramp-zoom.hpp
+    src/key/smart-key.cpp
+    src/key/smart-key.hpp
     src/capture/auto-capture.cpp
     src/capture/auto-capture.hpp
     src/capture/active-app.cpp

@@ -22144,6 +22144,8 @@ static void hex_patterns_test(uint32_t w, uint32_t h, const char *base_image, co
 	base_set_log_handler(prev_log, prev_param);
 }
 
+#include "smart-key-test.hpp"
+
 int main(int argc, char **argv)
 {
 	if (argc < 7) {
@@ -22348,6 +22350,14 @@ int main(int argc, char **argv)
 
 	if (getenv("STAGEKIT_TEST_ONLY_AMBIENT_PATTERNS")) { // its own run: see tests/run-tests.sh
 		ambient_patterns_test(w, h, base_image, out + "/../ambient-patterns");
+		obs_shutdown();
+		printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures,
+		       g_failures == 1 ? "" : "s");
+		return g_failures ? 1 : 0;
+	}
+
+	if (getenv("STAGEKIT_TEST_ONLY_SMART_KEY")) { // its own run: see tests/run-tests.sh
+		smart_key_test(out + "/../smart-key");
 		obs_shutdown();
 		printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures,
 		       g_failures == 1 ? "" : "s");

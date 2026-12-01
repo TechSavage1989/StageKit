@@ -1,0 +1,300 @@
+// StageKit Smart Key
+//
+// Takes a coloured screen (green, blue or any colour) out from behind a
+// source. Every value here is the picture's own (non-linear) value; the last
+// pass turns its colour into linear light when OBS draws in linear light.
+//
+// How a pixel is judged (key_amount): its chroma (BT.709 Cb and Cr) is split
+// into the part along the key colour's chroma (s) and the part across it (o).
+// (s - o) over the key's own chroma strength is 1 for the screen itself,
+// about 0 for anything grey, white or black, and below 0 for colours away
+// from the key (skin, against green). A darker or brighter part of the same
+// screen keeps its hue, so a shadow on the screen still reads as screen.
+//
+// The key colour is not one colour: a small map of the screen (the plate) is
+// made from the pixels that are clearly screen, filled in under the subject
+// from around it and followed over time. Each pixel is judged against the
+// screen's colour where it is, so an unevenly lit screen keys evenly.
+//
+// Only constant loop bounds, float(i) casts and no inout parameters: the
+// same file is compiled by Direct3D on Windows.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;      // the source (premultiplied), or the plate being filled or followed
+uniform texture2d plate;      // the screen's colour map: rgb, and how sure it is in alpha
+uniform texture2d matte;      // how much of each pixel is kept, in red
+
+uniform float3 key_rgb;       // the screen's colour as a whole
+uniform float key_lo;         // at or under this key amount a pixel is kept whole
+uniform float key_hi;         // at or over this a pixel is taken out whole
+uniform float spill;          // 0..1: how much of the screen's colour is taken off what is kept
+uniform float unmix;          // 0..1: how much a part-kept pixel's colour is cleaned of the screen
+uniform float plate_on;       // 0 or 1: judge each pixel against the plate
+uniform float2 texel;         // one pixel of what is sampled, in uv
+uniform float2 cell;          // one cell of the plate, in uv of the source
+uniform float radius;         // pixels: the fill's step, the choke or the feather
+uniform float erode;          // 1 shrinks the matte, 0 grows it
+uniform float mix_rate;       // 0..1: how far the plate moves towards the new one this frame
+uniform float view;           // 0 the result, 1 the matte, 2 the plate
+uniform float linear_out;     // 1 when OBS draws in linear light
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointClamp {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+float luma(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float2 chroma(float3 c)
+{
+	float y = luma(c);
+	return float2((c.b - y) / 1.8556, (c.r - y) / 1.5748);
+}
+
+float3 from_ycc(float y, float2 cc)
+{
+	float r = y + 1.5748 * cc.y;
+	float b = y + 1.8556 * cc.x;
+	float g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+	return saturate(float3(r, g, b));
+}
+
+float3 straight(float4 p)
+{
+	return p.rgb / max(p.a, 0.0001);
+}
+
+// 1 for the screen, about 0 for grey, under 0 away from it.
+float key_amount(float3 c, float3 k)
+{
+	float2 kc = chroma(k);
+	float km = max(length(kc), 0.02);
+	float2 kd = kc / km;
+	float2 pc = chroma(c);
+	float s = dot(pc, kd);
+	float o = abs(pc.x * kd.y - pc.y * kd.x);
+	return (s - o) / km;
+}
+
+// The screen's colour where uv is: the plate's where it is sure and keeps
+// the screen's hue, else the screen's colour as a whole.
+float3 local_key(float2 uv)
+{
+	float4 pl = plate.Sample(linearClamp, uv);
+	float2 g = chroma(key_rgb);
+	float2 l = chroma(pl.rgb);
+	float along = dot(l, g) / max(length(l) * length(g), 0.0001);
+	float trust = plate_on * saturate(pl.a * 4.0) * saturate((along - 0.8) * 5.0);
+	return lerp(key_rgb, pl.rgb, trust);
+}
+
+float kept(float3 c, float3 k)
+{
+	float m = key_amount(c, k);
+	return 1.0 - saturate((m - key_lo) / max(key_hi - key_lo, 0.001));
+}
+
+float3 to_linear(float3 c)
+{
+	float3 lo = c / 12.92;
+	float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+	return lerp(lo, hi, step(0.04045, c));
+}
+
+// ---- the plate ------------------------------------------------------------
+
+// One plate cell: the mean of the pixels in it that are clearly screen, and
+// what share of it they are.
+float4 PSGather(VertData v_in) : TARGET
+{
+	float2 base = v_in.uv - cell * 0.5;
+	float3 sum = float3(0.0, 0.0, 0.0);
+	float weight = 0.0;
+	for (int j = 0; j < 6; j++) {
+		for (int i = 0; i < 6; i++) {
+			float2 at = base + cell * (float2(float(i), float(j)) + 0.5) / 6.0;
+			float4 p = image.Sample(linearClamp, at);
+			float3 c = straight(p);
+			float w = p.a * smoothstep(0.3, 0.6, key_amount(c, key_rgb));
+			sum += c * w;
+			weight += w;
+		}
+	}
+	float3 mean = weight > 0.0001 ? sum / weight : key_rgb;
+	return float4(mean, weight / 36.0);
+}
+
+// Fills cells under the subject from the cells round them, one step wider
+// each pass.
+float4 PSFill(VertData v_in) : TARGET
+{
+	float4 own = image.Sample(pointClamp, v_in.uv);
+	float3 sum = own.rgb * own.a * 2.0;
+	float weight = own.a * 2.0;
+	float most = 0.0;
+	for (int j = -1; j <= 1; j++) {
+		for (int i = -1; i <= 1; i++) {
+			float2 at = v_in.uv + float2(float(i), float(j)) * texel * radius;
+			float4 n = image.Sample(pointClamp, at);
+			float w = n.a * ((i == 0 || j == 0) ? 0.5 : 0.35);
+			sum += n.rgb * w;
+			weight += w;
+			most = max(most, n.a);
+		}
+	}
+	float3 rgb = weight > 0.0001 ? sum / weight : key_rgb;
+	return float4(rgb, max(own.a, most * 0.85));
+}
+
+// Follows the new plate (image) from the one before (plate), by mix_rate.
+float4 PSFollow(VertData v_in) : TARGET
+{
+	float4 before = plate.Sample(pointClamp, v_in.uv);
+	float4 now = image.Sample(pointClamp, v_in.uv);
+	return lerp(before, now, mix_rate);
+}
+
+// ---- the matte ------------------------------------------------------------
+
+float4 PSKey(VertData v_in) : TARGET
+{
+	float4 p = image.Sample(pointClamp, v_in.uv);
+	float a = p.a > 0.0001 ? kept(straight(p), local_key(v_in.uv)) : 0.0;
+	return float4(a, a, a, 1.0);
+}
+
+// Shrinks (erode 1) or grows (erode 0) the matte by radius pixels.
+float4 PSChoke(VertData v_in) : TARGET
+{
+	float here = matte.Sample(pointClamp, v_in.uv).r;
+	float lo = here;
+	float hi = here;
+	for (int i = 0; i < 8; i++) {
+		float t = float(i) * 0.7853982;
+		float2 d = float2(cos(t), sin(t)) * texel * radius;
+		float a = matte.Sample(linearClamp, v_in.uv + d).r;
+		float b = matte.Sample(linearClamp, v_in.uv + d * 0.5).r;
+		lo = min(lo, min(a, b));
+		hi = max(hi, max(a, b));
+	}
+	float v = lerp(hi, lo, erode);
+	return float4(v, v, v, 1.0);
+}
+
+// ---- the result -----------------------------------------------------------
+
+float4 PSComposite(VertData v_in) : TARGET
+{
+	float a = matte.Sample(pointClamp, v_in.uv).r;
+	if (radius > 0.01) {
+		float sum = a * 2.0;
+		float weight = 2.0;
+		for (int i = 0; i < 8; i++) {
+			float t = float(i) * 0.7853982 + 0.3926991;
+			float2 d = float2(cos(t), sin(t)) * texel * radius;
+			sum += matte.Sample(linearClamp, v_in.uv + d * 0.5).r * 1.0;
+			sum += matte.Sample(linearClamp, v_in.uv + d).r * 0.5;
+			weight += 1.5;
+		}
+		a = sum / weight;
+	}
+	float4 p = image.Sample(pointClamp, v_in.uv);
+	float3 c = straight(p);
+	float3 k = local_key(v_in.uv);
+
+	// A pixel kept in part is the subject's colour laid over the screen's:
+	// take the screen's share back out.
+	float part = max(a, 0.1);
+	float3 own = saturate((c - (1.0 - part) * k) / part);
+	c = lerp(c, own, unmix * step(a, 0.999));
+
+	// Take the screen's colour cast off what is kept: the chroma along the
+	// key colour's, keeping the pixel's brightness.
+	float2 kc = chroma(k);
+	float2 kd = kc / max(length(kc), 0.0001);
+	float2 cc = chroma(c);
+	float along = max(dot(cc, kd), 0.0);
+	c = from_ycc(luma(c), cc - kd * along * spill);
+
+	float4 result = float4(c, a * p.a);
+	float4 shown = view > 1.5 ? float4(k, 1.0) : (view > 0.5 ? float4(a, a, a, 1.0) : result);
+	shown.rgb = lerp(shown.rgb, to_linear(shown.rgb), linear_out);
+	return shown;
+}
+
+technique Gather
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSGather(v_in);
+	}
+}
+
+technique Fill
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFill(v_in);
+	}
+}
+
+technique Follow
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFollow(v_in);
+	}
+}
+
+technique Key
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSKey(v_in);
+	}
+}
+
+technique Choke
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSChoke(v_in);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSComposite(v_in);
+	}
+}

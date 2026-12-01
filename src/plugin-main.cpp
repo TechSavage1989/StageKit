@@ -51,6 +51,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "transition/morph.hpp"
 #include "view/cropped-view.hpp"
 #include "zoom/ramp-zoom.hpp"
+#include "key/smart-key.hpp"
 // ==== scene-filters:modes ====
 #include "placement/scene-modes.hpp"
 // ==== end scene-filters:modes ====
@@ -151,6 +152,7 @@ bool obs_module_load(void)
 	stagekit::register_show_in_scenes();
 	stagekit::register_place_item();
 	stagekit::register_ramp_zoom();
+	stagekit::register_smart_key();
 	stagekit::register_cropped_view();
 	stagekit::register_auto_capture();
 	stagekit::register_updater_test_hooks();
