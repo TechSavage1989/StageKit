@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Version | 0.1.0 (in `buildspec.json`). First pre-release is `0.1.0-beta1` |
 | Repository | https://github.com/TechSavage1989/StageKit (public; visibility verified, not changed) |
 | Default branch | `main`, which holds all work so far (pull request #1, merged 2026-11-12) |
-| Working branch | claude/project-thread-w7abd4: Smart Key tuning, specks, invert, spill colours (beta267). |
+| Working branch | claude/project-thread-w7abd4: Smart Key weak backdrops and live status (beta268). |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
 | Gate | Checks passed |
@@ -22,6 +22,20 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | `LAYOUT`, `MODES_HIDE`, `SCENE_TRANS_OVERRIDE` | 40, 29, 9 |
 | `SHADOW_FLICKER`, `SHADOW_EACH`, `TOOLTIPS` | 32, 13, 12 |
 | The other nineteen gates (the test program's waiting changed for all of them) | all passed |
+
+## Smart Key: weak backdrops, live status (beta268)
+
+The owner tried beta267 on an olive painted wall with clutter at the sides; the window stayed on
+"Waiting" and nothing was keyed. Their frame (from a screenshot) is detected here, as olive, but
+its tuning removed the face, hair and shirt: the wall's normalized chroma is 0.07 from skin.
+`key_reach`/`held_back` in `smart-key-math.hpp` now hold the thresholds back on such a colour, and
+the status lines are live and say why (weak, no colour found, colour not in the picture). Why their
+filter never detected was **not found**: the same frame detects on OpenGL here. Two candidates were
+addressed: a size change of the input threw every sample away (now it does not), and the window's
+status was only ever built once. The log now says once, after 10 s, how many samples were taken,
+looked at and discarded: ask for that line if it still waits. Tested: 81 scalar checks (a room
+fixture), the GPU fixture's room checks (78 Smart Key checks). Next: AI person segmentation (the
+owner chose it on 2026-12-01).
 
 ## Smart Key: tuning, specks, invert, spill colours (beta267)
 
