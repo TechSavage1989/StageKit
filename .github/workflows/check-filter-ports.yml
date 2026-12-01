@@ -75,7 +75,7 @@ jobs:
           "$RUNNER_TEMP/alpha-bounds"
       - name: Check Smart Key synthetic math
         run: |
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/smart-key-math-test.cpp -o "$RUNNER_TEMP/smart-key-math"
+          c++ -std=c++17 -O3 -Wall -Wextra -Werror -DSTAGEKIT_SOURCE_DIR="\"$PWD\"" tests/smart-key-math-test.cpp src/key/person-net.cpp -o "$RUNNER_TEMP/smart-key-math"
           "$RUNNER_TEMP/smart-key-math"
       - name: Install OBS development files
         run: |

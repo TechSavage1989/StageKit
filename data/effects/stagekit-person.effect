@@ -1,0 +1,77 @@
+// Smart Key's Key by: Person. The person model's mask is 256 x 256; this lays
+// it over the full picture by joint bilateral upsampling: each pixel takes the
+// mask of the sixteen mask cells round it, weighted by how near they are and by
+// how alike their colour (this frame's own 256 x 256 copy of the picture) is
+// to the pixel's own, so the edge follows the picture's edge rather than the
+// mask's blocks. A file of its own so a refusal cannot take the colour key along.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;        // the source: sRGB-encoded, linear premultiplied
+uniform texture2d person_mask;  // coverage in r, 256 x 256
+uniform texture2d person_guide; // the picture at 256 x 256: non-linear premultiplied RGBA8
+uniform float2 person_texel;    // one mask cell, in uv
+uniform float edge_detail;      // how much colour differences count, 0..1
+
+sampler_state linearClamp {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointClamp {
+	Filter = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv = v_in.uv;
+	return v_out;
+}
+
+float3 straight_color(float4 c)
+{
+	float3 value = saturate(c.rgb / max(c.a, 0.00001));
+	float3 low = 12.92 * value;
+	float3 high = 1.055 * pow(value, float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+	return lerp(low, high, step(float3(0.0031308, 0.0031308, 0.0031308), value));
+}
+
+float4 PSPerson(VertData v_in) : TARGET
+{
+	float3 c = straight_color(image.Sample(linearClamp, v_in.uv));
+	float2 cell = v_in.uv / person_texel - 0.5;
+	float2 base = floor(cell);
+	// 0 colour weight: plain smooth upsampling; 1: edges follow colour hard.
+	float range = 4.0 + 196.0 * edge_detail * edge_detail;
+	float sum = 0.0;
+	float weight = 0.0;
+	for (int j = -1; j <= 2; ++j) {
+		for (int i = -1; i <= 2; ++i) {
+			float2 at = base + float2(float(i), float(j));
+			float2 uv = (at + 0.5) * person_texel;
+			float m = person_mask.SampleLevel(pointClamp, uv, 0).r;
+			float4 g = person_guide.SampleLevel(pointClamp, uv, 0);
+			float3 q = saturate(g.rgb / max(g.a, 0.00001));
+			float2 d = cell - at;
+			float near = exp(-0.5 * dot(d, d));
+			float3 dc = c - q;
+			float alike = exp(-range * dot(dc, dc));
+			float w = near * alike + 0.00001 * near;
+			sum += m * w;
+			weight += w;
+		}
+	}
+	float a = saturate(sum / max(weight, 0.000001));
+	return float4(a, a, a, 1.0);
+}
+
+technique Person { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPerson(v_in); } }

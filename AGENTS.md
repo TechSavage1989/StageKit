@@ -576,6 +576,28 @@ change of the input's size no longer discards samples in flight (only the screen
 A chroma key cannot cut a person from an ordinary room; the owner chose AI person segmentation
 as the next step (2026-12-01).
 
+*Key by: Person (AI)* (`by`, `KeyBy`, by number, append-only: 0 Screen colour, as it comes; 1 Person;
+beta269). No onnxruntime or other runtime: `src/key/person-net.*` is a CPU engine for exactly the
+operations of MediaPipe's selfie segmenter (Apache-2.0, 256 x 256, RGB 0..1 stretched to square),
+read from `data/models/person-segmenter.skm`, which `scripts/make-person-model.py` writes from the
+pinned .tflite (SHA-256 checked; activations fused, conv weights stored [tap][ic][oc], TF SAME
+padding with the extra pixel after). Its notice is `data/models/LICENSE-person-segmenter.txt`; keep
+both in the package. `person-net.cpp` is built at -O3 on GCC/Clang (its loops rely on vectorising;
+MSVC's /O2 does it). `Segmenter` (`person-segmenter.*`) is the Detector's shape: one worker thread,
+a one-job mailbox, submit and take only `try_lock`, nothing of OBS's but `os_fopen`, never the
+graphics lock; masks are smoothed over time where they change little and taken at once where they
+change much, and a new generation (a size change) forgets the history. On the graphics thread a
+256 x 256 guide is drawn every frame (`Sample`, non-linear premultiplied RGBA8), read back through
+`ReadbackFence` at `person_rate` (2..30 a second, elapsed-time gated, never a tick modulo), and the
+mask is uploaded to a dynamic R8 texture. `data/effects/stagekit-person.effect` (a file of its own,
+so a Direct3D refusal leaves the colour key working) upsamples it by joint bilateral weights
+against that guide (`edge_detail`) into an R16F matte that goes through the usual Clean, Choke,
+Feather and Final passes; spill is off in this mode. While no mask has come the source passes
+through. Tested: `person_tests` in the scalar test (92 operations, against MediaPipe's own 64 x 64
+mask within 0.03 mean, an empty olive room 0.0) and `check_person` in the shared GPU fixture (a
+public-domain portrait, `tests/data/person.ppm`, more than 96% agreement outside the soft edge,
+the `smart_key_person_probe` proc). Not run on Direct3D or Windows hardware yet.
+
 ## Build and test
 
 Linux (needs `libobs-dev`, `qt6-base-dev`, `obs-studio`, `xvfb`, Python Pillow):

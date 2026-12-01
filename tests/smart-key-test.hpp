@@ -253,6 +253,79 @@ inline void register_picture()
 	obs_register_source(&info);
 }
 
+// A photograph for Key by: Person (tests/data/person.ppm, 256 x 256), drawn
+// stretched to the fixture's size; the filter's 256 x 256 copy of it is then
+// the photograph's own shape again.
+struct Photo {
+	QImage image;
+	gs_texture_t *texture = nullptr;
+};
+
+inline QString test_data(const char *name)
+{
+#ifdef STAGEKIT_SOURCE_DIR
+	return QString::fromUtf8(STAGEKIT_SOURCE_DIR) + "/tests/data/" + name;
+#else
+	return QString::fromUtf8(name);
+#endif
+}
+
+inline void register_photo()
+{
+	static bool registered = false;
+	if (std::exchange(registered, true))
+		return;
+	obs_source_info info{};
+	info.id = "stagekit_test_smart_key_photo";
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_SRGB;
+	info.get_name = [](void *) {
+		return "Smart Key photograph";
+	};
+	info.create = [](obs_data_t *, obs_source_t *) -> void * {
+		auto *state = new Photo;
+		state->image = QImage(test_data("person.ppm")).convertToFormat(QImage::Format_RGBA8888);
+		return state;
+	};
+	info.destroy = [](void *data) {
+		auto *state = static_cast<Photo *>(data);
+		obs_enter_graphics();
+		gs_texture_destroy(state->texture);
+		obs_leave_graphics();
+		delete state;
+	};
+	info.get_width = [](void *) -> uint32_t {
+		return kWidth;
+	};
+	info.get_height = [](void *) -> uint32_t {
+		return kHeight;
+	};
+	info.video_render = [](void *data, gs_effect_t *) {
+		auto *state = static_cast<Photo *>(data);
+		if (state->image.isNull())
+			return;
+		if (!state->texture) {
+			const uint8_t *planes[] = {state->image.constBits()};
+			state->texture = gs_texture_create(uint32_t(state->image.width()),
+							   uint32_t(state->image.height()), GS_RGBA, 1, planes, 0);
+		}
+		if (!state->texture)
+			return;
+		auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		auto *image = gs_effect_get_param_by_name(effect, "image");
+		const bool linear = gs_get_linear_srgb(), previous = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(linear);
+		if (linear)
+			gs_effect_set_texture_srgb(image, state->texture);
+		else
+			gs_effect_set_texture(image, state->texture);
+		while (gs_effect_loop(effect, "Draw"))
+			gs_draw_sprite(state->texture, 0, kWidth, kHeight);
+		gs_enable_framebuffer_srgb(previous);
+	};
+	obs_register_source(&info);
+}
+
 inline void graphics(std::function<void()> operation)
 {
 	obs_queue_task(
@@ -846,6 +919,101 @@ inline void check_room(QStringList &issues, std::vector<std::pair<QString, Frame
 	obs_source_release(camera);
 }
 
+struct PersonProbe {
+	long long status = 0, runs = 0, masks = 0;
+	double ms = 0.0;
+};
+
+inline PersonProbe person_probe(obs_source_t *filter)
+{
+	PersonProbe result;
+	calldata_t call;
+	calldata_init(&call);
+	if (proc_handler_call(obs_source_get_proc_handler(filter), "smart_key_person_probe", &call)) {
+		result.status = calldata_int(&call, "status");
+		result.runs = calldata_int(&call, "runs");
+		result.masks = calldata_int(&call, "masks");
+		result.ms = calldata_float(&call, "ms");
+	}
+	calldata_free(&call);
+	return result;
+}
+
+// Key by: Person, on a photograph with no screen: the person is kept, the room
+// removed, and the matte agrees with the mask MediaPipe's own runtime made of
+// the same picture (tests/data/person-mediapipe-mask.pgm, 64 x 64).
+inline void check_person(QStringList &issues, std::vector<std::pair<QString, Frame>> &sheets)
+{
+	register_photo();
+	const QImage reference =
+		QImage(test_data("person-mediapipe-mask.pgm")).convertToFormat(QImage::Format_Grayscale8);
+	expect(issues, !reference.isNull(), "person: the reference mask is there");
+	auto *camera = obs_source_create_private("stagekit_test_smart_key_photo", "Smart Key photograph", nullptr);
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_int(settings, "key_by", 1);
+	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_double(settings, "clean", 0.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key person filter", settings);
+	obs_data_release(settings);
+	if (!camera || !filter) {
+		expect(issues, false, "person fixture can be created");
+		obs_source_release(filter);
+		obs_source_release(camera);
+		return;
+	}
+	obs_source_inc_showing(camera);
+	obs_source_filter_add(camera, filter);
+	QElapsedTimer timer;
+	timer.start();
+	PersonProbe found;
+	do {
+		capture(camera);
+		found = person_probe(filter);
+		QCoreApplication::processEvents();
+		QThread::msleep(20);
+	} while ((found.status != 3 || found.masks < 3) && timer.elapsed() < 10000);
+	settle();
+	const Frame keyed = capture(camera);
+	sheets.emplace_back("Key by: Person (AI)", keyed);
+	printf("Smart Key person: status=%lld runs=%lld masks=%lld last run %.1f ms\n", found.status, found.runs,
+	       found.masks, found.ms);
+	expect(issues, found.status == 3 && found.masks >= 3, "person: the person finder runs and its masks are used");
+	const auto alpha_at = [&](float u, float v) {
+		return pixel(keyed, uint32_t(u * float(kWidth)), uint32_t(v * float(kHeight)))[3];
+	};
+	expect(issues, alpha_at(0.449f, 0.195f) >= 240 && alpha_at(0.469f, 0.625f) >= 240,
+	       "person: the face and the chest are kept");
+	expect(issues, alpha_at(0.04f, 0.04f) <= 15 && alpha_at(0.9375f, 0.234f) <= 15,
+	       "person: the room behind is removed");
+	unsigned agree = 0, total = 0;
+	if (!reference.isNull())
+		for (uint32_t y = 0; y < kHeight; ++y)
+			for (uint32_t x = 0; x < kWidth; ++x) {
+				const int rx = int((float(x) + 0.5f) / float(kWidth) * 64.0f);
+				const int ry = int((float(y) + 0.5f) / float(kHeight) * 64.0f);
+				const int want = reference.constScanLine(ry)[rx];
+				if (want > 64 && want < 192)
+					continue; // MediaPipe's own soft edge
+				++total;
+				agree += (pixel(keyed, x, y)[3] >= 128) == (want >= 128) ? 1u : 0u;
+			}
+	printf("Smart Key person: %u of %u pixels agree with MediaPipe's mask\n", agree, total);
+	expect(issues, total > 10000 && float(agree) > float(total) * 0.96f,
+	       "person: the matte agrees with MediaPipe's own mask");
+	configure(filter, [](obs_data_t *d) { obs_data_set_int(d, "view_mode", 1); });
+	sheets.emplace_back("Person: Matte view", capture(camera));
+	configure(filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "view_mode", 0);
+		obs_data_set_int(d, "key_by", 0);
+	});
+	settle();
+	expect(issues, person_probe(filter).status == 0, "person: keying by colour again lets the person finder go");
+	obs_source_filter_remove(camera, filter);
+	obs_source_dec_showing(camera);
+	obs_source_release(filter);
+	obs_source_release(camera);
+}
+
 // Custom spill: a chosen spill colour is removed instead of the key colour,
 // and the removed amount can be turned into a chosen colour.
 inline void check_spill_colours(QStringList &issues, Fixture &fixture, std::vector<std::pair<QString, Frame>> &sheets)
@@ -1278,6 +1446,7 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 	check_spill_colours(issues, fixture, sheets);
 	check_automatic_quality(issues, sheets);
 	check_room(issues, sheets);
+	check_person(issues, sheets);
 	expect(issues, save_sheet(capture_path, sheets), "genuine rendered contact sheet is saved");
 	const Probe final = probe(fixture.filter);
 	printf("Smart Key sample counts: issued=%lld completed=%lld pending=%lld skipped=%lld rejected=%lld\n",
