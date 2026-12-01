@@ -52,6 +52,10 @@ constexpr float kPlateFollowSeconds = 0.3f;
 // Saved enum values: append only.
 enum class ColorMode { Automatic = 0, Manual = 1 };
 enum class ViewMode { Final = 0, Matte = 1, Spill = 2, Plate = 3 };
+enum class SpillColor { Key = 0, Custom = 1 };
+enum class SpillReplace { Neutral = 0, Custom = 1 };
+// How quickly tuned thresholds follow a new measurement, in seconds.
+constexpr float kTuneFollowSeconds = 1.5f;
 
 float number(obs_data_t *data, const char *name, float fallback, float low, float high)
 {
@@ -77,8 +81,8 @@ struct Settings {
 	key::Crop crop;
 	ColorMode mode = ColorMode::Automatic;
 	ViewMode view = ViewMode::Final;
-	bool continuous = false, even_light = false;
-	float choke = 0.0f, feather = 1.0f, wrap = 0.0f;
+	bool continuous = false, even_light = false, auto_tune = true, invert = false;
+	float choke = 0.0f, feather = 1.0f, wrap = 0.0f, clean = 4.0f;
 	int sample_every = 12;
 	uint32_t manual_color = 0xff00ff00u;
 	uint64_t revision = 0;
@@ -94,6 +98,8 @@ struct Effect {
 	gs_eparam_t *feather = nullptr, *curve = nullptr, *crop = nullptr, *wrap = nullptr;
 	gs_eparam_t *view = nullptr, *output_linear = nullptr;
 	gs_eparam_t *plate = nullptr, *plate_on = nullptr, *cell = nullptr, *mix_rate = nullptr;
+	gs_eparam_t *luma_soft = nullptr, *spill_rgb = nullptr, *spill_custom = nullptr, *replace_rgb = nullptr;
+	gs_eparam_t *replace_on = nullptr, *invert = nullptr, *clean = nullptr;
 	// The screen colour map every pass that judges a pixel reads. Without one
 	// (Even out uneven lighting off) a texture of its own stands in and plate_on
 	// is 0, so each pixel is judged against the one key colour exactly as before.
@@ -131,12 +137,20 @@ struct Effect {
 		plate_on = gs_effect_get_param_by_name(effect, "plate_on");
 		cell = gs_effect_get_param_by_name(effect, "cell");
 		mix_rate = gs_effect_get_param_by_name(effect, "mix_rate");
+		luma_soft = gs_effect_get_param_by_name(effect, "luma_soft");
+		spill_rgb = gs_effect_get_param_by_name(effect, "spill_rgb");
+		spill_custom = gs_effect_get_param_by_name(effect, "spill_custom");
+		replace_rgb = gs_effect_get_param_by_name(effect, "replace_rgb");
+		replace_on = gs_effect_get_param_by_name(effect, "replace_on");
+		invert = gs_effect_get_param_by_name(effect, "invert_matte");
+		clean = gs_effect_get_param_by_name(effect, "clean");
 		for (const char *name :
-		     {"Matte", "Morphology", "Feather", "Final", "Sample", "Gather", "Fill", "Follow"})
+		     {"Matte", "Clean", "Morphology", "Feather", "Final", "Sample", "Gather", "Fill", "Follow"})
 			if (!gs_effect_get_technique(effect, name))
 				return false;
 		return image && matte && background && key_rgb && thresholds && texel && axis && choke && feather &&
-		       curve && crop && wrap && view && output_linear && plate && plate_on && cell && mix_rate;
+		       curve && crop && wrap && view && output_linear && plate && plate_on && cell && mix_rate &&
+		       luma_soft && spill_rgb && spill_custom && replace_rgb && replace_on && invert && clean;
 	}
 
 	void color(const key::KeySettings &s)
@@ -149,6 +163,14 @@ struct Effect {
 		gs_effect_set_vec4(thresholds, &values);
 		gs_effect_set_texture(plate, plate_texture ? plate_texture : stand_in);
 		gs_effect_set_float(plate_on, plate_enabled && plate_texture ? 1.0f : 0.0f);
+		gs_effect_set_float(luma_soft, s.luma_softness);
+		vec3 spill, replace;
+		vec3_set(&spill, s.spill_key.r, s.spill_key.g, s.spill_key.b);
+		vec3_set(&replace, s.replace.r, s.replace.g, s.replace.b);
+		gs_effect_set_vec3(spill_rgb, &spill);
+		gs_effect_set_float(spill_custom, s.custom_spill ? 1.0f : 0.0f);
+		gs_effect_set_vec3(replace_rgb, &replace);
+		gs_effect_set_float(replace_on, s.replace_spill ? 1.0f : 0.0f);
 	}
 
 	void direction(uint32_t w, uint32_t h, float x, float y)
@@ -232,11 +254,15 @@ public:
 	struct Job {
 		std::array<uint8_t, kSampleBytes> pixels{};
 		key::Crop crop;
+		key::Rgb key;
 		uint64_t generation = 0;
+		bool detect = true, tune = false;
 	};
 	struct Result {
 		key::Detection detection;
+		key::Tuning tuning;
 		uint64_t generation = 0;
+		bool detecting = true;
 	};
 
 	Detector() : worker_([this] { run(); }) {}
@@ -250,7 +276,8 @@ public:
 		worker_.join();
 	}
 
-	bool submit(const uint8_t *pixels, uint32_t stride, key::Crop crop, uint64_t generation)
+	bool submit(const uint8_t *pixels, uint32_t stride, key::Crop crop, uint64_t generation, key::Rgb color,
+		    bool detect, bool tune)
 	{
 		std::unique_lock lock(mutex_, std::try_to_lock);
 		if (!lock || queued_)
@@ -260,6 +287,9 @@ public:
 			       size_t(kSampleWidth) * 4);
 		job_.crop = crop;
 		job_.generation = generation;
+		job_.key = color;
+		job_.detect = detect;
+		job_.tune = tune;
 		queued_ = true;
 		wake_.notify_one();
 		return true;
@@ -288,9 +318,20 @@ private:
 				next = job_;
 				queued_ = false;
 			}
-			Result result{key::detect_key_rgba(next.pixels.data(), kSampleWidth, kSampleHeight,
-							   size_t(kSampleWidth) * 4, next.crop),
-				      next.generation};
+			Result result;
+			result.generation = next.generation;
+			result.detecting = next.detect;
+			key::Rgb tune_for = next.key;
+			if (next.detect) {
+				result.detection = key::detect_key_rgba(next.pixels.data(), kSampleWidth, kSampleHeight,
+									size_t(kSampleWidth) * 4, next.crop);
+				tune_for = result.detection.color;
+			}
+			// Thresholds are measured against the colour that will be keyed:
+			// the one just found, or the one in use when nothing is detected.
+			if (next.tune && (!next.detect || result.detection.valid))
+				result.tuning = key::tune_rgba(next.pixels.data(), kSampleWidth, kSampleHeight,
+							       size_t(kSampleWidth) * 4, tune_for, next.crop);
 			std::lock_guard lock(mutex_);
 			result_ = result;
 			result_ready_ = true;
@@ -309,8 +350,9 @@ struct Readback {
 	gs_stagesurf_t *stage = nullptr;
 	std::unique_ptr<key::ReadbackFence> fence;
 	key::Crop crop;
+	key::Rgb key;
 	uint64_t generation = 0, frame = 0;
-	bool pending = false;
+	bool pending = false, detect = true, tune = false;
 };
 
 class SmartKey {
@@ -358,7 +400,8 @@ public:
 		proc_handler_add(
 			obs_source_get_proc_handler(source_),
 			"void smart_key_probe(out bool ready, out bool detected, out float confidence, out int key_color, "
-			"out int issued, out int completed, out int pending, out int skipped, out int rejected, out int plates)",
+			"out int issued, out int completed, out int pending, out int skipped, out int rejected, out int plates, "
+			"out bool tuned, out float similarity, out float luma_tolerance, out float luma_softness)",
 			[](void *data, calldata_t *call) { static_cast<SmartKey *>(data)->probe(call); }, this);
 	}
 
@@ -395,6 +438,14 @@ public:
 		s->math.similarity = number(settings, "similarity", 10.0f, 0.0f, 100.0f) * 0.01f;
 		s->math.smoothness = number(settings, "smoothness", 8.0f, 0.0f, 100.0f) * 0.01f;
 		s->math.luma_tolerance = number(settings, "luma_tolerance", 100.0f, 0.0f, 100.0f) * 0.01f;
+		s->math.luma_softness = s->math.smoothness;
+		s->math.custom_spill = obs_data_get_int(settings, "spill_color_mode") == int(SpillColor::Custom);
+		s->math.spill_key = unpack(uint32_t(obs_data_get_int(settings, "spill_color")));
+		s->math.replace_spill = obs_data_get_int(settings, "spill_replace") == int(SpillReplace::Custom);
+		s->math.replace = unpack(uint32_t(obs_data_get_int(settings, "spill_replace_color")));
+		s->auto_tune = obs_data_get_bool(settings, "auto_tune");
+		s->invert = obs_data_get_bool(settings, "invert_matte");
+		s->clean = number(settings, "clean", 4.0f, 0.0f, 20.0f);
 		s->math.spill = number(settings, "spill_strength", 65.0f, 0.0f, 100.0f) * 0.01f;
 		s->math.gamma = number(settings, "matte_gamma", 1.0f, 0.1f, 4.0f);
 		s->math.contrast = number(settings, "matte_contrast", 1.0f, 0.1f, 4.0f);
@@ -411,7 +462,20 @@ public:
 		s->view = ViewMode(std::clamp(obs_data_get_int(settings, "view_mode"), 0LL, 3LL));
 		s->background = obs_data_get_string(settings, "background_source");
 		const auto previous = config();
-		const bool changed = !previous || s->mode != previous->mode ||
+		// Tuning switched off from anywhere (the window, a key, a script):
+		// the sliders start from what was tuned, so the matte does not jump.
+		if (previous && previous->auto_tune && !s->auto_tune &&
+		    obs_data_has_user_value(settings, "tuned_similarity")) {
+			s->math.similarity = number(settings, "tuned_similarity", 0.10f, 0.0f, 1.0f);
+			s->math.smoothness = number(settings, "tuned_smoothness", 0.08f, 0.0f, 1.0f);
+			s->math.luma_tolerance = number(settings, "tuned_luma", 1.0f, 0.0f, 1.0f);
+			s->math.luma_softness = s->math.smoothness;
+			obs_data_set_double(settings, "similarity", double(s->math.similarity) * 100.0);
+			obs_data_set_double(settings, "smoothness", double(s->math.smoothness) * 100.0);
+			obs_data_set_double(settings, "luma_tolerance", double(s->math.luma_tolerance) * 100.0);
+			obs_data_set_bool(settings, "auto_tune_was", false);
+		}
+		const bool changed = !previous || s->mode != previous->mode || s->auto_tune != previous->auto_tune ||
 				     s->manual_color != previous->manual_color || s->crop.left != previous->crop.left ||
 				     s->crop.right != previous->crop.right || s->crop.top != previous->crop.top ||
 				     s->crop.bottom != previous->crop.bottom;
@@ -419,6 +483,17 @@ public:
 		// Resume with the last confident auto colour, then reacquire from live input.
 		if (!previous && s->mode == ColorMode::Automatic && obs_data_has_user_value(settings, "detected_color"))
 			s->math.key = unpack(uint32_t(obs_data_get_int(settings, "detected_color")));
+		// Resume with the last tuning too, so a reload does not flash the
+		// untuned key while the first sample is on its way.
+		if (!previous && obs_data_has_user_value(settings, "tuned_similarity")) {
+			key::Tuning saved;
+			saved.similarity = number(settings, "tuned_similarity", 0.10f, 0.0f, 1.0f);
+			saved.smoothness = number(settings, "tuned_smoothness", 0.08f, 0.0f, 1.0f);
+			saved.luma_tolerance = number(settings, "tuned_luma", 1.0f, 0.0f, 1.0f);
+			saved.luma_softness = number(settings, "tuned_luma_soft", 0.08f, 0.0f, 1.0f);
+			saved.valid = true;
+			tuning_ = tuning_target_ = saved;
+		}
 		std::atomic_store(&settings_, std::shared_ptr<const Settings>(std::move(s)));
 	}
 
@@ -432,10 +507,15 @@ public:
 		if (detector_ && detector_->take(result)) {
 			const bool locked = !forced_ && temporal_.detected() &&
 					    (s->mode == ColorMode::Manual || !s->continuous);
-			if (result.generation != generation_ || locked ||
-			    !temporal_.observe(result.detection, forced_)) {
+			bool used = false;
+			if (result.generation != generation_) {
+				++rejected_;
+			} else if (!result.detecting) {
+				used = true;
+			} else if (locked || !temporal_.observe(result.detection, forced_)) {
 				++rejected_;
 			} else {
+				used = true;
 				++completed_;
 				confidence_ = result.detection.confidence;
 				detected_ = true;
@@ -452,7 +532,10 @@ public:
 				if (!s->continuous || manual_request)
 					obs_source_update_properties(source_);
 			}
+			if (used && result.tuning.valid && s->auto_tune)
+				take_tuning(result.tuning);
 		}
+		advance_tuning(seconds);
 		active_color_ = pack(temporal_.advance(seconds));
 		const bool use_background = s->wrap > 0.0f && s->view == ViewMode::Final &&
 					    obs_source_enabled(source_) && !s->background.empty();
@@ -478,6 +561,7 @@ public:
 	bool ready() const { return ready_; }
 	bool detected() const { return detected_; }
 	bool auto_available() const { return auto_available_; }
+	bool tuned() const { return tuned_; }
 	bool automatic() const { return config()->mode == ColorMode::Automatic; }
 
 	void render()
@@ -510,6 +594,12 @@ public:
 		// image through the very same filter twice within one OBS video frame.
 		key::KeySettings math = s->math;
 		math.key = temporal_.color();
+		if (s->auto_tune && tuning_.valid) {
+			math.similarity = tuning_.similarity;
+			math.smoothness = tuning_.smoothness;
+			math.luma_tolerance = tuning_.luma_tolerance;
+			math.luma_softness = tuning_.luma_softness;
+		}
 		gs_texture_t *input = nullptr, *alpha = nullptr, *background = nullptr;
 		{
 			RawDrawing raw;
@@ -530,13 +620,22 @@ public:
 				effect_.plate_enabled = plate != nullptr;
 				alpha = matte_->render({input, w, h, math});
 			}
-			if (alpha && std::abs(s->choke) > 0.0001f) {
-				alpha = edge_pass(scratch_[0], alpha, w, h, *s, 1.0f, 0.0f, "Morphology");
-				if (alpha)
-					alpha = edge_pass(scratch_[1], alpha, w, h, *s, 0.0f, 1.0f, "Morphology");
+			// Each pass writes the scratch texture the one before did not.
+			int into = 0;
+			const auto pass = [&](float x, float y, const char *technique) {
+				if (alpha) {
+					alpha = edge_pass(scratch_[into], alpha, w, h, *s, x, y, technique);
+					into ^= 1;
+				}
+			};
+			if (s->clean > 0.0001f)
+				pass(0.0f, 0.0f, "Clean");
+			if (std::abs(s->choke) > 0.0001f) {
+				pass(1.0f, 0.0f, "Morphology");
+				pass(0.0f, 1.0f, "Morphology");
 			}
-			if (alpha && s->feather > 0.0001f)
-				alpha = edge_pass(scratch_[0], alpha, w, h, *s, 1.0f, 0.0f, "Feather");
+			if (s->feather > 0.0001f)
+				pass(1.0f, 0.0f, "Feather");
 			if (alpha && s->wrap > 0.0f && s->view == ViewMode::Final)
 				background = draw_background();
 		}
@@ -570,6 +669,7 @@ private:
 			if (!own_manual)
 				confidence_ = 0.0f;
 			forced_ = false;
+			tuned_ = false;
 			active_color_ = pack(fallback);
 		}
 		const uint64_t request = requests_.load();
@@ -578,7 +678,39 @@ private:
 			++generation_;
 			forced_ = true;
 			detected_ = false;
+			tuned_ = false;
 		}
+	}
+
+	void take_tuning(const key::Tuning &t)
+	{
+		const bool first = !tuned_;
+		tuning_target_ = t;
+		if (first || !tuning_.valid)
+			tuning_ = t;
+		tuned_ = true;
+		obs_data_t *saved = obs_source_get_settings(source_);
+		obs_data_set_double(saved, "tuned_similarity", t.similarity);
+		obs_data_set_double(saved, "tuned_smoothness", t.smoothness);
+		obs_data_set_double(saved, "tuned_luma", t.luma_tolerance);
+		obs_data_set_double(saved, "tuned_luma_soft", t.luma_softness);
+		obs_data_release(saved);
+		if (first)
+			obs_source_update_properties(source_);
+	}
+
+	void advance_tuning(float seconds)
+	{
+		if (!tuning_target_.valid || !tuning_.valid || !std::isfinite(seconds) || seconds <= 0.0f)
+			return;
+		const float weight = -std::expm1(-std::min(seconds, 0.25f) / kTuneFollowSeconds);
+		const auto follow = [weight](float &value, float target) {
+			value += (target - value) * weight;
+		};
+		follow(tuning_.similarity, tuning_target_.similarity);
+		follow(tuning_.smoothness, tuning_target_.smoothness);
+		follow(tuning_.luma_tolerance, tuning_target_.luma_tolerance);
+		follow(tuning_.luma_softness, tuning_target_.luma_softness);
 	}
 
 	void poll_readbacks()
@@ -601,7 +733,8 @@ private:
 				uint32_t stride = 0;
 				if (gs_stagesurface_map(slot.stage, &data, &stride)) {
 					if (!data || stride < kSampleWidth * 4 || !detector_ ||
-					    !detector_->submit(data, stride, slot.crop, slot.generation))
+					    !detector_->submit(data, stride, slot.crop, slot.generation, slot.key,
+							       slot.detect, slot.tune))
 						++skipped_;
 					gs_stagesurface_unmap(slot.stage);
 				} else {
@@ -619,8 +752,12 @@ private:
 	void sample(gs_texture_t *input, const Settings &s)
 	{
 		poll_readbacks();
-		const bool wants_sample = forced_ ||
-					  (s.mode == ColorMode::Automatic && (!temporal_.detected() || s.continuous));
+		const bool wants_detection =
+			forced_ || (s.mode == ColorMode::Automatic && (!temporal_.detected() || s.continuous));
+		// Tuning wants one measurement per key colour, then follows the screen
+		// as often as the colour does.
+		const bool wants_tuning = s.auto_tune && (!tuned_ || (s.mode == ColorMode::Automatic && s.continuous));
+		const bool wants_sample = wants_detection || wants_tuning;
 		if (!wants_sample || !detector_ || last_submitted_ == frame_)
 			return;
 		// A source need not draw on every OBS tick. An exact modulo slot can
@@ -660,6 +797,9 @@ private:
 		available->generation = generation_;
 		available->frame = frame_;
 		available->crop = s.crop;
+		available->key = temporal_.color();
+		available->detect = wants_detection;
+		available->tune = s.auto_tune;
 		++pending_;
 		++issued_;
 	}
@@ -736,6 +876,7 @@ private:
 		effect_.direction(w, h, x, y);
 		gs_effect_set_float(effect_.choke, s.choke);
 		gs_effect_set_float(effect_.feather, s.feather);
+		gs_effect_set_float(effect_.clean, s.clean);
 		return end_pass(into, effect_, input, w, h, technique);
 	}
 
@@ -855,6 +996,7 @@ private:
 		gs_effect_set_vec4(effect_.crop, &crop);
 		gs_effect_set_float(effect_.wrap, background ? s.wrap : 0.0f);
 		gs_effect_set_int(effect_.view, int(s.view));
+		gs_effect_set_float(effect_.invert, s.invert ? 1.0f : 0.0f);
 		gs_effect_set_bool(effect_.output_linear, linear);
 		while (gs_effect_loop(effect_.effect, "Final"))
 			gs_draw_sprite(input, 0, w, h);
@@ -874,6 +1016,10 @@ private:
 		calldata_set_int(call, "skipped", skipped_);
 		calldata_set_int(call, "rejected", rejected_);
 		calldata_set_int(call, "plates", plates_made_);
+		calldata_set_bool(call, "tuned", tuned_);
+		calldata_set_float(call, "similarity", tuning_.similarity);
+		calldata_set_float(call, "luma_tolerance", tuning_.luma_tolerance);
+		calldata_set_float(call, "luma_softness", tuning_.luma_softness);
 	}
 
 	obs_source_t *source_;
@@ -890,6 +1036,8 @@ private:
 	std::array<gs_texrender_t *, 2> scratch_{}, plates_{}, plate_work_{};
 	std::array<Readback, kReadbackSlots> readbacks_;
 	key::TemporalKey temporal_;
+	key::Tuning tuning_, tuning_target_;
+	std::atomic<bool> tuned_{false};
 	uint64_t seen_revision_ = 0, seen_request_ = 0, generation_ = 0, frame_ = 0;
 	uint64_t last_polled_ = UINT64_MAX, last_submitted_ = UINT64_MAX;
 	uint32_t width_ = 0, height_ = 0;
@@ -913,6 +1061,32 @@ void slider(obs_properties_t *props, const char *name, const char *label, double
 	if (suffix)
 		obs_property_float_set_suffix(p, suffix);
 	set_tip(p, obs_module_text((std::string(label) + ".Tip").c_str()));
+}
+
+bool tune_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool automatic = obs_data_get_bool(settings, "auto_tune");
+	// Switched off: start the sliders from what was tuned, so nothing jumps.
+	if (!automatic && obs_data_get_bool(settings, "auto_tune_was") &&
+	    obs_data_has_user_value(settings, "tuned_similarity")) {
+		obs_data_set_double(settings, "similarity", obs_data_get_double(settings, "tuned_similarity") * 100.0);
+		obs_data_set_double(settings, "smoothness", obs_data_get_double(settings, "tuned_smoothness") * 100.0);
+		obs_data_set_double(settings, "luma_tolerance", obs_data_get_double(settings, "tuned_luma") * 100.0);
+	}
+	obs_data_set_bool(settings, "auto_tune_was", automatic);
+	for (const char *name : {"similarity", "smoothness", "luma_tolerance"})
+		obs_property_set_visible(obs_properties_get(props, name), !automatic);
+	obs_property_set_visible(obs_properties_get(props, "tune_status"), automatic);
+	return true;
+}
+
+bool spill_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	obs_property_set_visible(obs_properties_get(props, "spill_color"),
+				 obs_data_get_int(settings, "spill_color_mode") == int(SpillColor::Custom));
+	obs_property_set_visible(obs_properties_get(props, "spill_replace_color"),
+				 obs_data_get_int(settings, "spill_replace") == int(SpillReplace::Custom));
+	return true;
 }
 
 bool mode_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -962,17 +1136,45 @@ obs_properties_t *get_properties(void *data)
 	obs_properties_add_group(props, "key_group", obs_module_text("SmartKey.KeyGroup"), OBS_GROUP_NORMAL, color);
 
 	auto *matte = obs_properties_create();
+	auto *tune = obs_properties_add_bool(matte, "auto_tune", obs_module_text("SmartKey.AutoTune"));
+	set_tip(tune, obs_module_text("SmartKey.AutoTune.Tip"));
+	obs_property_set_modified_callback(tune, tune_changed);
+	auto *tune_info = obs_properties_add_text(matte, "tune_status",
+						  obs_module_text(self && self->tuned() ? "SmartKey.Tune.Ready"
+											: "SmartKey.Tune.Waiting"),
+						  OBS_TEXT_INFO);
+	obs_property_text_set_info_word_wrap(tune_info, true);
 	slider(matte, "similarity", "SmartKey.Similarity", 0, 100, 0.1, "%");
 	slider(matte, "smoothness", "SmartKey.Smoothness", 0, 100, 0.1, "%");
 	slider(matte, "luma_tolerance", "SmartKey.LumaTolerance", 0, 100, 1, "%");
 	set_tip(obs_properties_add_bool(matte, "even_light", obs_module_text("SmartKey.EvenLight")),
 		obs_module_text("SmartKey.EvenLight.Tip"));
+	slider(matte, "clean", "SmartKey.Clean", 0, 20, 0.5, " px");
+	set_tip(obs_properties_add_bool(matte, "invert_matte", obs_module_text("SmartKey.Invert")),
+		obs_module_text("SmartKey.Invert.Tip"));
 	slider(matte, "matte_gamma", "SmartKey.Gamma", 0.1, 4, 0.01);
 	slider(matte, "matte_contrast", "SmartKey.Contrast", 0.1, 4, 0.01);
 	obs_properties_add_group(props, "matte_group", obs_module_text("SmartKey.MatteGroup"), OBS_GROUP_NORMAL, matte);
 
 	auto *edges = obs_properties_create();
 	slider(edges, "spill_strength", "SmartKey.Spill", 0, 100, 1, "%");
+	auto *spill_mode = obs_properties_add_list(edges, "spill_color_mode", obs_module_text("SmartKey.SpillColor"),
+						   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(spill_mode, obs_module_text("SmartKey.SpillColor.Key"), int(SpillColor::Key));
+	obs_property_list_add_int(spill_mode, obs_module_text("SmartKey.SpillColor.Custom"), int(SpillColor::Custom));
+	set_tip(spill_mode, obs_module_text("SmartKey.SpillColor.Tip"));
+	obs_property_set_modified_callback(spill_mode, spill_changed);
+	set_tip(obs_properties_add_color(edges, "spill_color", obs_module_text("SmartKey.SpillColorPick")),
+		obs_module_text("SmartKey.SpillColorPick.Tip"));
+	auto *replace = obs_properties_add_list(edges, "spill_replace", obs_module_text("SmartKey.SpillReplace"),
+						OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(replace, obs_module_text("SmartKey.SpillReplace.Neutral"),
+				  int(SpillReplace::Neutral));
+	obs_property_list_add_int(replace, obs_module_text("SmartKey.SpillReplace.Custom"), int(SpillReplace::Custom));
+	set_tip(replace, obs_module_text("SmartKey.SpillReplace.Tip"));
+	obs_property_set_modified_callback(replace, spill_changed);
+	set_tip(obs_properties_add_color(edges, "spill_replace_color", obs_module_text("SmartKey.SpillReplaceColor")),
+		obs_module_text("SmartKey.SpillReplaceColor.Tip"));
 	slider(edges, "choke", "SmartKey.Choke", -4, 4, 0.1, " px");
 	slider(edges, "feather", "SmartKey.Feather", 0, 4, 0.1, " px");
 	slider(edges, "light_wrap", "SmartKey.LightWrap", 0, 100, 1, "%");
@@ -1019,6 +1221,14 @@ void get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "key_color", 0xff00ff00u);
 	obs_data_set_default_bool(settings, "continuous", false);
 	obs_data_set_default_bool(settings, "even_light", false);
+	obs_data_set_default_bool(settings, "auto_tune", true);
+	obs_data_set_default_bool(settings, "auto_tune_was", true);
+	obs_data_set_default_double(settings, "clean", 4.0);
+	obs_data_set_default_bool(settings, "invert_matte", false);
+	obs_data_set_default_int(settings, "spill_color_mode", int(SpillColor::Key));
+	obs_data_set_default_int(settings, "spill_color", 0xff00ff00u);
+	obs_data_set_default_int(settings, "spill_replace", int(SpillReplace::Neutral));
+	obs_data_set_default_int(settings, "spill_replace_color", 0xff4d99ffu);
 	obs_data_set_default_int(settings, "sample_every", 12);
 	obs_data_set_default_double(settings, "similarity", 10.0);
 	obs_data_set_default_double(settings, "smoothness", 8.0);

@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Version | 0.1.0 (in `buildspec.json`). First pre-release is `0.1.0-beta1` |
 | Repository | https://github.com/TechSavage1989/StageKit (public; visibility verified, not changed) |
 | Default branch | `main`, which holds all work so far (pull request #1, merged 2026-11-12) |
-| Working branch | claude/project-thread-w7abd4, PR #289: Smart Key *Even out uneven lighting* (beta266). |
+| Working branch | claude/project-thread-w7abd4: Smart Key tuning, specks, invert, spill colours (beta267). |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
 | Gate | Checks passed |
@@ -22,6 +22,19 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | `LAYOUT`, `MODES_HIDE`, `SCENE_TRANS_OVERRIDE` | 40, 29, 9 |
 | `SHADOW_FLICKER`, `SHADOW_EACH`, `TOOLTIPS` | 32, 13, 12 |
 | The other nineteen gates (the test program's waiting changed for all of them) | all passed |
+
+## Smart Key: tuning, specks, invert, spill colours (beta267)
+
+The owner's dark backlit subject on a violet screen keyed out: its brightness-normalized chroma is
+the screen's, and Luma tolerance was 100% (off). `auto_tune` (on) has the detector worker run
+`tune_rgba` on the 96x54 thumbnail it already reads and set similarity, smoothness, luma tolerance
+and `luma_soft` (a soft luma ramp, new), followed over 1.5 s and saved as `tuned_*`; turning it off
+copies those into the sliders in `update`. `clean` (4 px) is a Clean pass before Morphology: a ring
+of eight taps removes specks and fills holes. `invert_matte`, `spill_color_mode`/`spill_color` and
+`spill_replace`/`spill_replace_color` are in the effect and the scalar math alike. Defaults change
+existing filters on purpose. Tested: 73 scalar checks, the GPU fixture's dark-subject, speck,
+invert and spill checks on OpenGL. The tooltip run crashed locally inside the retro effects port's
+window, after the Smart Key window had been checked; that run is not in CI and was not looked into.
 
 ## Smart Key: even out uneven lighting (beta266)
 

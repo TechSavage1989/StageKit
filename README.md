@@ -1881,10 +1881,14 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
    If detection cannot find a clear screen, choose **Manual** and pick its colour, or adjust
    **Garbage matte crop** to exclude objects outside the screen before pressing **Auto-detect**.
 2. Switch **View mode** to **Matte**. The background should be black and the subject white.
-   Raise **Similarity** only enough to remove screen wrinkles and uneven colour. Keep
-   **Luma tolerance** at 100% initially so darker screen patches also disappear. If one side
-   of the screen is lit differently or a slightly different colour, tick **Even out uneven
-   lighting** before raising Similarity further.
+   **Tune from the screen** (on as it comes) measures the screen and sets Similarity,
+   Smoothness and Luma tolerance for it, so a dark or backlit subject on a blue or violet
+   screen stays solid and hair keeps soft edges. **Remove specks up to** takes out stray spots
+   on the screen and fills small holes in the subject. If one side of the screen is lit
+   differently or a slightly different colour, tick **Even out uneven lighting**. To tune by
+   hand, untick **Tune from the screen**: the sliders start from the measured values. Raise
+   **Similarity** only enough to remove screen wrinkles and uneven colour, and lower **Luma
+   tolerance** if a dark subject shows through.
 3. Adjust **Smoothness** for hair and motion edges. Start with the default one-pixel
    **Edge feather**. A small positive **Choke / expand** can remove a remaining fringe;
    a negative value restores coverage at thin edges.
@@ -1909,9 +1913,16 @@ An unevenly lit screen keyed with one colour, then with **Even out uneven lighti
 | Sample every N frames | 12 | Request a 96 by 54 sample at this interval. Busy GPU samples are skipped. |
 | Similarity | 10% | Width of the fully removed colour range in normalized Rec.709 chroma. Higher values remove more. |
 | Smoothness | 8% | Soft transition outside that range. Higher values retain more partially transparent coverage. |
+| Tune from the screen | On | Measure the screen in the 96 by 54 sample and set Similarity, Smoothness and Luma tolerance from how much its colour and brightness vary, with a soft brightness edge so hair keeps partial coverage. Measured when a key colour is found or chosen and followed with Follow lighting changes. The three sliders are hidden while it is on; switching it off starts them from the tuned values. |
+| Remove specks up to | 4 px | Remove isolated spots of matte on the screen and fill small holes in the subject up to this size, looking at a ring of eight samples around each pixel. Edges joined to the subject are kept. 0 turns it off. |
+| Invert matte | Off | Keep the screen colour and remove everything else, for example to place a picture inside a screen. |
 | Even out uneven lighting | Off | Learn the screen's own colour across the picture (a 32 by 18 map, filled in behind the subject from the screen around it and following changes of light), and judge each pixel and its spill against the screen's colour there. For screens lit unevenly or drifting in hue from side to side. |
 | Luma tolerance | 100% | Separate brightness protection. Lower values keep pixels whose brightness differs from the key; 100% allows screen shadows to key out. |
 | Spill strength | 65% | Reduce the cast towards any selected key hue, balancing RGB to retain brightness and protecting warm skin-like colours. |
+| Spill to remove | The key colour | Which colour cast Spill strength removes. Choose **A colour I choose** when the light bouncing onto the subject is a different shade from the screen. |
+| Spill colour | Green | The cast to remove, with Spill to remove set to A colour I choose. |
+| Replace spill with | Neutral | What removed spill becomes. Neutral leaves a grey balance; **A colour I choose** turns it into that hue at the same strength, keeping brightness. |
+| Replacement colour | Warm orange | The hue removed spill is turned into. |
 | Choke / expand | 0 px | Positive values shrink the matte; negative values expand it. Range: -4 to 4 source pixels. |
 | Edge feather | 1 px | Small separable alpha blur. Range: 0 to 4 source pixels. |
 | Light wrap | 0% | Blend the selected background into keyed boundary pixels without changing alpha. |
@@ -1928,6 +1939,8 @@ readback; a worker analyzes only the small thumbnail. The default drawing uses i
 matte generation, horizontal feather and final composition with vertical feather. Choke/expand
 adds two passes, and optional wrap also draws the selected background at low resolution. Even out
 uneven lighting adds six passes over a 32 by 18 map, once per frame, and nothing read back.
+Remove specks adds one full-size pass of nine samples. Tuning is worked out by the detection worker
+from the same thumbnail, so it adds no GPU work.
 
 **Limits.** This is a chroma keyer, not AI segmentation. Clothing or objects that match the screen,
 severe compression, missing hair detail, and fully black screen shadows cannot be reconstructed.

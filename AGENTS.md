@@ -551,6 +551,19 @@ texture, and binding the input raw there read the input undecoded in every pass 
 failed). Gather and the map's trust are measured against the key itself (`screen_like`: hue and
 brightness-normalized strength), never the map, or the map creeps onto a pale subject.
 
+*Tune from the screen* (`auto_tune`, on as it comes; beta267, the owner of a dark backlit subject on a
+violet screen: "the quality by default isn't that great and not very automatic"). The detector worker
+measures the screen in the thumbnail it already has (`tune_rgba` in smart-key-math.hpp: pixels near
+the key in chroma and brightness, borders weighted) and sets similarity, smoothness, luma tolerance
+and a soft luma ramp (`luma_soft`, separate from smoothness); the result follows with a 1.5 s time
+constant and is saved as `tuned_*` (own settings). Switching it off, from anywhere, copies the tuned
+values into the sliders in `update`. *Remove specks up to* (`clean`, 4 px; Clean pass, a ring of eight
+taps), *Invert matte* (`invert_matte`, after gamma/contrast, before wrap), *Spill to remove*
+(`spill_color_mode`/`spill_color`) and *Replace spill with* (`spill_replace`/`spill_replace_color`:
+the removed amount added back along the colour's CbCr direction, `balance`, no Y′ change) are mirrored
+in the scalar math. New defaults apply to saved filters on purpose (OBS saves no default values);
+tests that need exact thresholds set `auto_tune` false and `clean` 0.
+
 ## Build and test
 
 Linux (needs `libobs-dev`, `qt6-base-dev`, `obs-studio`, `xvfb`, Python Pillow):
