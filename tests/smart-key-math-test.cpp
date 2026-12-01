@@ -354,6 +354,69 @@ void temporal_tests()
 }
 } // namespace
 
+// A backlit, nearly black subject in front of a bright blue-violet screen: the
+// owner's real camera, reduced. Its brightness-normalized colour looks like the
+// screen's, so only brightness can tell them apart.
+void tuning_tests()
+{
+	const Rgb screen{0.36f, 0.30f, 0.98f}, subject{0.03f, 0.02f, 0.10f};
+	Image image;
+	for (uint32_t y = 0; y < Image::height; ++y)
+		for (uint32_t x = 0; x < Image::width; ++x) {
+			const float exposure = 0.85f + 0.15f * (float)y / (float)(Image::height - 1);
+			const bool inside = x >= 30 && x < 66 && y >= 12;
+			image.pixel(x, y,
+				    inside ? subject
+					   : Rgb{screen.r * exposure, screen.g * exposure, screen.b * exposure});
+		}
+	KeySettings by_hand;
+	by_hand.key = screen;
+	check(alpha(subject, by_hand) < 0.01f,
+	      "by hand, the dark subject keys out like the screen (the reported fault)");
+	const Tuning t = tune_rgba(image.data.data(), Image::width, Image::height, image.stride, screen);
+	check(t.valid, "tuning finds the screen");
+	KeySettings tuned = by_hand;
+	tuned.similarity = t.similarity;
+	tuned.smoothness = t.smoothness;
+	tuned.luma_tolerance = t.luma_tolerance;
+	tuned.luma_softness = t.luma_softness;
+	check(alpha(subject, tuned) > 0.99f, "tuned, the dark subject is opaque");
+	bool screen_clear = true;
+	for (int level = 85; level <= 100; ++level) {
+		const float e = (float)level / 100.0f;
+		screen_clear = screen_clear && alpha({screen.r * e, screen.g * e, screen.b * e}, tuned) < 0.001f;
+	}
+	check(screen_clear, "tuned, the whole lit range of the screen stays transparent");
+	const float half = alpha(blend(subject, screen, 0.5f), tuned),
+		    quarter = alpha(blend(subject, screen, 0.25f), tuned);
+	check(half > 0.15f && half < 0.95f && quarter < half, "tuned, a half-covered hair pixel is partly kept");
+	check(t.luma_tolerance < 0.25f && t.similarity <= 0.20f, "tuning stays within its bounds");
+	Image empty;
+	empty.fill({0.5f, 0.5f, 0.5f});
+	check(!tune_rgba(empty.data.data(), Image::width, Image::height, empty.stride, screen).valid,
+	      "no screen in view: no tuning");
+}
+
+void spill_colour_tests()
+{
+	KeySettings s;
+	s.key = {0.0f, 1.0f, 0.0f};
+	s.spill = 1.0f;
+	const Rgb spilled{0.40f, 0.60f, 0.40f};
+	const SpillResult green = suppress_spill(spilled, s);
+	s.custom_spill = true;
+	s.spill_key = {1.0f, 0.0f, 1.0f};
+	const SpillResult magenta = suppress_spill(spilled, s);
+	check(green.amount > 0.01f && magenta.amount < 0.0001f && rgb_distance(magenta.color, spilled) < 0.0001f,
+	      "a custom spill colour removes that colour's cast, not the key's");
+	s.spill_key = {0.0f, 0.9f, 0.1f};
+	s.replace_spill = true;
+	s.replace = {1.0f, 0.6f, 0.3f};
+	const SpillResult warm = suppress_spill(spilled, s);
+	check(warm.color.r > green.color.r + 0.02f && std::abs(luminance(warm.color) - luminance(spilled)) < 0.02f,
+	      "spill replaced with a warm colour tints warm and keeps brightness");
+}
+
 int main()
 {
 	matte_tests();
@@ -361,6 +424,8 @@ int main()
 	synthetic_frame_tests();
 	detection_tests();
 	temporal_tests();
+	tuning_tests();
+	spill_colour_tests();
 	if (failures) {
 		std::fprintf(stderr, "%u of %u Smart Key math checks failed\n", failures, checks);
 		return 1;

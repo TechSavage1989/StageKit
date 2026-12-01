@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace stagekit::smart_key {
 
@@ -23,7 +25,18 @@ struct KeySettings {
 	float similarity = 0.10f;
 	float smoothness = 0.08f;
 	float luma_tolerance = 1.0f;
+	// The ramp from the luma tolerance to fully kept. Automatic tuning widens
+	// it so a dark subject's edges (hair) get soft partial coverage; by hand it
+	// is the smoothness, as it always was.
+	float luma_softness = 0.08f;
 	float spill = 0.65f;
+	// Spill colour to remove: the key itself unless a custom one is chosen.
+	Rgb spill_key{0.0f, 1.0f, 0.0f};
+	bool custom_spill = false;
+	// What the removed spill becomes: neutral (nothing added) or this hue, at
+	// the same strength the spill had.
+	Rgb replace{0.5f, 0.5f, 0.5f};
+	bool replace_spill = false;
 	float gamma = 1.0f;
 	float contrast = 1.0f;
 };
@@ -78,8 +91,8 @@ inline float alpha(Rgb color, const KeySettings &s)
 	const float colour_alpha = smooth_step(s.similarity, s.similarity + width, chroma_distance(color, s.key));
 	// Luma is an independent foreground protection, not part of colour distance.
 	// At the default tolerance of one it is off, so dim screen patches key out.
-	const float luma_alpha =
-		smooth_step(s.luma_tolerance, s.luma_tolerance + width, std::abs(luminance(color) - luminance(s.key)));
+	const float luma_alpha = smooth_step(s.luma_tolerance, s.luma_tolerance + std::max(s.luma_softness, 0.0001f),
+					     std::abs(luminance(color) - luminance(s.key)));
 	return std::max(colour_alpha, luma_alpha);
 }
 
@@ -94,9 +107,15 @@ struct SpillResult {
 	float amount = 0.0f;
 };
 
+// The RGB change that moves a colour along a unit CbCr direction with Y' fixed.
+inline Rgb balance(float cb_axis, float cr_axis)
+{
+	return {1.5748f * cr_axis, -0.187324273f * cb_axis - 0.468124273f * cr_axis, 1.8556f * cb_axis};
+}
+
 inline SpillResult suppress_spill(Rgb color, const KeySettings &s)
 {
-	const Chroma key = raw_chroma(s.key);
+	const Chroma key = raw_chroma(s.custom_spill ? s.spill_key : s.key);
 	const float key_length = std::sqrt(key.cb * key.cb + key.cr * key.cr);
 	if (key_length <= 0.0001f || s.spill <= 0.0f)
 		return {color, 0.0f};
@@ -117,7 +136,7 @@ inline SpillResult suppress_spill(Rgb color, const KeySettings &s)
 	// balance vector has zero Y': preserve brightness rather than darkening an
 	// edge by subtracting a green or blue channel. Bound the change to the RGB
 	// gamut before applying it, avoiding clipping that would change brightness.
-	const Rgb change{1.5748f * cr_axis, -0.187324273f * cb_axis - 0.468124273f * cr_axis, 1.8556f * cb_axis};
+	const Rgb change = balance(cb_axis, cr_axis);
 	const auto room = [](float value, float direction) {
 		return direction > 0.00001f ? value / direction
 					    : (direction < -0.00001f ? (1.0f - value) / -direction
@@ -125,8 +144,19 @@ inline SpillResult suppress_spill(Rgb color, const KeySettings &s)
 	};
 	amount = std::max(
 		0.0f, std::min({amount, room(color.r, change.r), room(color.g, change.g), room(color.b, change.b)}));
-	return {{saturate(color.r - amount * change.r), saturate(color.g - amount * change.g),
-		 saturate(color.b - amount * change.b)},
+	Rgb add{};
+	if (s.replace_spill) {
+		// The spill's strength turned to the chosen hue: a warm or neutral
+		// tint in place of the screen's cast, with brightness kept.
+		const Chroma r = raw_chroma(s.replace);
+		const float r_length = std::sqrt(r.cb * r.cb + r.cr * r.cr);
+		if (r_length > 0.0001f) {
+			const Rgb to = balance(r.cb / r_length, r.cr / r_length);
+			add = {amount * to.r, amount * to.g, amount * to.b};
+		}
+	}
+	return {{saturate(color.r - amount * change.r + add.r), saturate(color.g - amount * change.g + add.g),
+		 saturate(color.b - amount * change.b + add.b)},
 		amount};
 }
 
@@ -262,6 +292,91 @@ inline Detection detect_key_rgba(const uint8_t *data, uint32_t width, uint32_t h
 	const float confidence = coverage * (0.75f + 0.25f * separation);
 	return confidence >= 0.40f ? Detection{{sum.r / total, sum.g / total, sum.b / total}, confidence, true}
 				   : Detection{};
+}
+
+// Thresholds worked out from the screen itself, for Automatic tuning. Only the
+// pixels near the key's colour and near the screen's usual brightness count, so
+// a dark subject lit by the screen (whose brightness-normalized colour can look
+// like the screen's) does not widen the screen's own spread.
+struct Tuning {
+	float similarity = 0.10f, smoothness = 0.08f, luma_tolerance = 1.0f, luma_softness = 0.08f;
+	bool valid = false;
+};
+
+inline Tuning tune_rgba(const uint8_t *data, uint32_t width, uint32_t height, size_t stride, Rgb key, Crop crop = {})
+{
+	if (!data || width < 4 || height < 4 || width > 1024 || height > 1024 || stride < (size_t)width * 4 ||
+	    stride > std::numeric_limits<size_t>::max() / height)
+		return {};
+	struct Seen {
+		float distance, luma, weight;
+	};
+	const Chroma target = chroma(key);
+	const float key_luma = luminance(key);
+	// At most about 96 by 54 samples, whatever the thumbnail's size.
+	const uint32_t step_x = std::max(1u, width / 96), step_y = std::max(1u, height / 54);
+	std::vector<Seen> kept;
+	kept.reserve(size_t(width / step_x + 1) * (height / step_y + 1));
+	unsigned visible = 0;
+	for (uint32_t y = 0; y < height; y += step_y) {
+		for (uint32_t x = 0; x < width; x += step_x) {
+			const float u = ((float)x + 0.5f) / (float)width, v = ((float)y + 0.5f) / (float)height;
+			if (!crop_contains(crop, u, v))
+				continue;
+			const uint8_t *pixel = data + (size_t)y * stride + (size_t)x * 4;
+			if (pixel[3] < 224)
+				continue;
+			++visible;
+			const float scale = 1.0f / (float)pixel[3];
+			const Rgb rgb{saturate((float)pixel[0] * scale), saturate((float)pixel[1] * scale),
+				      saturate((float)pixel[2] * scale)};
+			const float distance = chroma_distance(chroma(rgb), target);
+			if (distance > 0.20f)
+				continue;
+			const bool border = u < 0.18f || u > 0.82f || v < 0.18f || v > 0.82f;
+			kept.push_back({distance, luminance(rgb), border ? 3.0f : 1.0f});
+		}
+	}
+	if (visible < 32 || key_luma < 0.02f)
+		return {};
+	// Screen pixels are those near the key's brightness. The usual screen
+	// brightness is the key's own; dark subject pixels fall far below it.
+	const auto percentile = [&](auto value, float share) {
+		std::vector<std::pair<float, float>> order;
+		order.reserve(kept.size());
+		float total = 0.0f;
+		for (const Seen &seen : kept)
+			if (seen.luma >= key_luma * 0.45f && seen.luma <= key_luma * 1.8f) {
+				order.emplace_back(value(seen), seen.weight);
+				total += seen.weight;
+			}
+		const size_t n = order.size();
+		if (n == 0)
+			return std::make_pair(0.0f, 0.0f);
+		std::sort(order.begin(), order.end());
+		float seen = 0.0f;
+		for (size_t i = 0; i < n; ++i) {
+			seen += order[i].second;
+			if (seen >= total * share)
+				return std::make_pair(order[i].first, total);
+		}
+		return std::make_pair(order[n - 1].first, total);
+	};
+	const auto [spread, screen] = percentile([](const Seen &s) { return s.distance; }, 0.90f);
+	if (screen < 24.0f || screen < (float)visible * 0.12f)
+		return {};
+	const float darkest = percentile([](const Seen &s) { return s.luma; }, 0.03f).first;
+	const float brightest = percentile([](const Seen &s) { return s.luma; }, 0.97f).first;
+	Tuning t;
+	t.similarity = std::clamp(spread * 1.2f + 0.015f, 0.04f, 0.20f);
+	t.smoothness = std::clamp(t.similarity * 0.6f + 0.02f, 0.04f, 0.12f);
+	const float deviation = std::max({key_luma - darkest, brightest - key_luma, 0.0f});
+	t.luma_tolerance = std::clamp(deviation * 1.25f + 0.03f, 0.05f, 1.0f);
+	// From the tolerance up to most of the way to black: a pixel half subject,
+	// half screen (a hair strand) is kept in part rather than all or nothing.
+	t.luma_softness = std::clamp((key_luma - t.luma_tolerance) * 0.7f, t.smoothness, 0.35f);
+	t.valid = true;
+	return t;
 }
 
 class TemporalKey {

@@ -23,6 +23,13 @@ uniform texture2d plate_image; // rgb the screen's colour there, a how sure
 uniform float plate_on;        // 0 or 1; at 0 every pixel is judged against key_rgb exactly
 uniform float2 cell;           // one plate cell, in uv of the source
 uniform float mix_rate;        // 0..1: how far the plate moves to the new one this frame
+uniform float luma_soft;       // the ramp from the luma tolerance to fully kept
+uniform float3 spill_rgb;      // a custom spill colour, used by spill_custom
+uniform float spill_custom;    // 0: remove the key's cast; 1: spill_rgb's
+uniform float3 replace_rgb;    // what removed spill becomes, by replace_on
+uniform float replace_on;      // 0: neutral; 1: replace_rgb's hue at the spill's strength
+uniform float invert_matte;    // 0 or 1
+uniform float clean;           // speck and hole size to clean, in source pixels
 
 sampler_state linearClamp {
 	Filter = Linear;
@@ -113,7 +120,7 @@ float4 PSMatte(VertData v_in) : TARGET
 	float colour_alpha = smoothstep(thresholds.x, thresholds.x + width, distance);
 	// Luma protects foreground only when requested. It does not inflate chroma
 	// distance or leave holes in a shaded screen at the default tolerance of 1.
-	float luma_alpha = smoothstep(thresholds.z, thresholds.z + width, abs(luma(c) - luma(k)));
+	float luma_alpha = smoothstep(thresholds.z, thresholds.z + max(luma_soft, 0.0001), abs(luma(c) - luma(k)));
 	float a = max(colour_alpha, luma_alpha);
 	return float4(a, a, a, 1.0);
 }
@@ -138,6 +145,29 @@ float4 PSMorphology(VertData v_in) : TARGET
 			inner = outer;
 	}
 	float a = lerp(inner, outer, radius - whole);
+	return float4(a, a, a, 1.0);
+}
+
+// Removes specks and fills holes smaller than clean: a pixel whose ring of
+// eight neighbours, clean pixels away, is all screen is screen, and one whose
+// ring is all subject is subject. Hair reaching out from the head keeps the head
+// in its ring, so only islands are touched.
+float4 PSClean(VertData v_in) : TARGET
+{
+	float a = image.Sample(linearClamp, v_in.uv).r;
+	float most = 0.0;
+	float least = 1.0;
+	for (int i = 0; i < 8; i++) {
+		float angle = float(i) * 0.785398;
+		float2 at = v_in.uv + float2(cos(angle), sin(angle)) * texel * clean;
+		float n = image.SampleLevel(linearClamp, at, 0).r;
+		most = max(most, n);
+		least = min(least, n);
+	}
+	float speck = 1.0 - smoothstep(0.1, 0.35, most);
+	a = lerp(a, min(a, most), speck);
+	float hole = smoothstep(0.65, 0.9, least);
+	a = lerp(a, max(a, least), hole);
 	return float4(a, a, a, 1.0);
 }
 
@@ -171,9 +201,15 @@ float gamut_room(float value, float direction)
 	return 100000.0;
 }
 
+float3 balance(float2 direction)
+{
+	return float3(1.5748 * direction.y, -0.187324273 * direction.x - 0.468124273 * direction.y,
+		1.8556 * direction.x);
+}
+
 float3 despill(float3 color, float3 k)
 {
-	float2 key = raw_chroma(k);
+	float2 key = raw_chroma(k * (1.0 - spill_custom) + spill_rgb * spill_custom);
 	float key_length = length(key);
 	if (key_length <= 0.0001 || thresholds.w <= 0.0)
 		return color;
@@ -189,11 +225,13 @@ float3 despill(float3 color, float3 k)
 	float amount = saturate(thresholds.w) * projection * alignment * (1.0 - 0.90 * skin);
 	// Remove only the positive component towards the key hue. Inverse CbCr
 	// balances all RGB channels while keeping Y' fixed, for any saturated key.
-	float3 change = float3(1.5748 * direction.y,
-		-0.187324273 * direction.x - 0.468124273 * direction.y, 1.8556 * direction.x);
+	float3 change = balance(direction);
 	amount = max(0.0, min(amount, min(gamut_room(color.r, change.r),
 		min(gamut_room(color.g, change.g), gamut_room(color.b, change.b)))));
-	return saturate(color - amount * change);
+	float2 r = raw_chroma(replace_rgb);
+	float r_length = length(r);
+	float3 add = balance(r / max(r_length, 0.0001)) * (amount * replace_on * step(0.0001, r_length));
+	return saturate(color - amount * change + add);
 }
 
 float3 to_linear(float3 c)
@@ -209,6 +247,7 @@ float4 PSFinal(VertData v_in) : TARGET
 	float3 original = straight_color(source_pixel);
 	float a = saturate(alpha_at(v_in.uv));
 	a = saturate((pow(a, 1.0 / max(matte_curve.x, 0.01)) - 0.5) * matte_curve.y + 0.5);
+	a = lerp(a, 1.0 - a, invert_matte);
 	float keyed_coverage = a;
 	// Crop is last so feather/expansion can never leak outside the kept area.
 	float keep = step(crop.x, v_in.uv.x) * step(crop.y, v_in.uv.y);
@@ -313,6 +352,7 @@ float4 PSSample(VertData v_in) : TARGET
 
 technique Matte { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMatte(v_in); } }
 technique Morphology { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMorphology(v_in); } }
+technique Clean { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSClean(v_in); } }
 technique Feather { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeather(v_in); } }
 technique Final { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFinal(v_in); } }
 technique Gather { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGather(v_in); } }

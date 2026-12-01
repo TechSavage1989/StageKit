@@ -52,8 +52,44 @@ inline uint8_t byte(float value)
 inline constexpr math::Rgb kUnevenLeft{0.55f, 0.80f, 0.05f}, kUnevenRight{0.02f, 0.72f, 0.55f};
 inline constexpr uint32_t kUnevenMiddle = 0xff4dc249u; // (0.285, 0.76, 0.30)
 
-inline Frame picture(uint32_t color, bool solid = false, bool uneven = false)
+// A dark, backlit subject on a violet screen, as from a phone camera: the
+// subject's brightness-normalized hue is close to the screen's, so only its
+// darkness tells it apart. It has a soft 6 px edge (hair), a 2x2 speck of grey
+// on the screen and a 2x2 hole of screen colour inside the subject.
+inline constexpr uint32_t kViolet = 0xfa4d5cu | 0xff000000u; // (0.36, 0.30, 0.98)
+inline constexpr math::Rgb kDarkSubject{0.03f, 0.02f, 0.10f};
+
+inline Frame dark_picture()
 {
+	Frame pixels(size_t(kWidth) * kHeight * 4);
+	const auto key = rgb(kViolet);
+	for (uint32_t y = 0; y < kHeight; ++y) {
+		for (uint32_t x = 0; x < kWidth; ++x) {
+			const float exposure = 0.85f + 0.15f * float(y) / float(kHeight - 1);
+			math::Rgb value{key.r * exposure, key.g * exposure, key.b * exposure};
+			const float distance = std::min({float(x) - 50.0f, 110.0f - float(x), float(y) - 20.0f});
+			const float cover = math::saturate(distance / 6.0f);
+			value = {value.r * (1.0f - cover) + kDarkSubject.r * cover,
+				 value.g * (1.0f - cover) + kDarkSubject.g * cover,
+				 value.b * (1.0f - cover) + kDarkSubject.b * cover};
+			if (x >= 14 && x < 16 && y >= 60 && y < 62)
+				value = {0.5f, 0.5f, 0.5f};
+			if (x >= 80 && x < 82 && y >= 60 && y < 62)
+				value = {key.r * exposure, key.g * exposure, key.b * exposure};
+			const size_t at = (size_t(y) * kWidth + x) * 4;
+			pixels[at] = byte(value.r);
+			pixels[at + 1] = byte(value.g);
+			pixels[at + 2] = byte(value.b);
+			pixels[at + 3] = 255;
+		}
+	}
+	return pixels;
+}
+
+inline Frame picture(uint32_t color, bool solid = false, bool uneven = false, bool dark = false)
+{
+	if (dark)
+		return dark_picture();
 	Frame pixels(size_t(kWidth) * kHeight * 4);
 	const auto key = rgb(color);
 	for (uint32_t y = 0; y < kHeight; ++y) {
@@ -99,7 +135,7 @@ inline Frame picture(uint32_t color, bool solid = false, bool uneven = false)
 
 struct Picture {
 	std::atomic<uint32_t> color{kGreen};
-	bool solid = false, uneven = false;
+	bool solid = false, uneven = false, dark = false;
 	gs_texture_t *texture = nullptr;
 	uint32_t drawn_color = 0;
 };
@@ -121,6 +157,7 @@ inline void register_picture()
 		state->color = uint32_t(obs_data_get_int(settings, "screen_color"));
 		state->solid = obs_data_get_bool(settings, "solid");
 		state->uneven = obs_data_get_bool(settings, "uneven");
+		state->dark = obs_data_get_bool(settings, "dark");
 		// A direct fixture control allows two distinct input draws in one
 		// video frame without waiting for OBS's deferred settings update.
 		proc_handler_add(
@@ -148,7 +185,7 @@ inline void register_picture()
 		auto *state = static_cast<Picture *>(data);
 		const uint32_t color = state->color.load();
 		if (!state->texture || state->drawn_color != color) {
-			const Frame pixels = picture(color, state->solid, state->uneven);
+			const Frame pixels = picture(color, state->solid, state->uneven, state->dark);
 			const uint8_t *planes[] = {pixels.data()};
 			gs_texture_destroy(state->texture);
 			state->texture = gs_texture_create(kWidth, kHeight, GS_RGBA, 1, planes, 0);
@@ -262,6 +299,8 @@ struct Probe {
 	double confidence = 0.0;
 	uint32_t key_color = 0;
 	long long issued = 0, completed = 0, pending = 0, skipped = 0, rejected = 0, plates = 0;
+	bool tuned = false;
+	double similarity = 0.0, luma_tolerance = 0.0, luma_softness = 0.0;
 };
 
 inline Probe probe(obs_source_t *filter)
@@ -280,6 +319,10 @@ inline Probe probe(obs_source_t *filter)
 		result.skipped = calldata_int(&call, "skipped");
 		result.rejected = calldata_int(&call, "rejected");
 		result.plates = calldata_int(&call, "plates");
+		result.tuned = calldata_bool(&call, "tuned");
+		result.similarity = calldata_float(&call, "similarity");
+		result.luma_tolerance = calldata_float(&call, "luma_tolerance");
+		result.luma_softness = calldata_float(&call, "luma_softness");
 		calldata_free(&call);
 	});
 	return result;
@@ -366,6 +409,10 @@ struct Fixture {
 		obs_data_set_int(settings, "color_mode", 1);
 		obs_data_set_int(settings, "key_color", kGreen);
 		obs_data_set_double(settings, "feather", 0.0);
+		obs_data_set_bool(settings, "auto_tune", false);
+		obs_data_set_double(settings, "clean", 0.0);
+		obs_data_set_bool(settings, "auto_tune", false);
+		obs_data_set_double(settings, "clean", 0.0);
 		obs_data_set_double(settings, "spill_strength", 0.0);
 		filter = obs_source_create_private("stagekit_smart_key", "Smart Key test filter", settings);
 		obs_data_release(settings);
@@ -493,6 +540,8 @@ inline void check_scene_input(QStringList &issues)
 	obs_data_set_int(settings, "color_mode", 1);
 	obs_data_set_int(settings, "key_color", kGreen);
 	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_bool(settings, "auto_tune", false);
+	obs_data_set_double(settings, "clean", 0.0);
 	obs_data_set_double(settings, "spill_strength", 0.0);
 	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key scene filter", settings);
 	obs_data_release(settings);
@@ -528,6 +577,8 @@ inline void check_background_cycles(QStringList &issues, Fixture &fixture)
 	obs_data_set_int(settings, "color_mode", 1);
 	obs_data_set_int(settings, "key_color", kBlue);
 	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_bool(settings, "auto_tune", false);
+	obs_data_set_double(settings, "clean", 0.0);
 	obs_data_set_double(settings, "spill_strength", 100.0);
 	obs_data_set_double(settings, "light_wrap", 100.0);
 	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key second filter", settings);
@@ -580,6 +631,140 @@ inline void check_background_cycles(QStringList &issues, Fixture &fixture)
 	obs_source_release(other);
 }
 
+// Automatic quality on a dark, backlit subject: tuned from the screen the
+// subject stays solid and soft at its edge, specks and holes are cleaned, the
+// matte inverts, and the spill colours can be chosen.
+inline void check_automatic_quality(QStringList &issues, std::vector<std::pair<QString, Frame>> &sheets)
+{
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_bool(settings, "dark", true);
+	auto *camera = obs_source_create_private("stagekit_test_smart_key_picture", "Smart Key dark subject", settings);
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_int(settings, "color_mode", 1);
+	obs_data_set_int(settings, "key_color", kViolet);
+	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_double(settings, "spill_strength", 0.0);
+	obs_data_set_bool(settings, "auto_tune", false);
+	obs_data_set_double(settings, "clean", 0.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key automatic filter", settings);
+	obs_data_release(settings);
+	if (!camera || !filter) {
+		expect(issues, false, "dark subject fixture can be created");
+		obs_source_release(filter);
+		obs_source_release(camera);
+		return;
+	}
+	obs_source_inc_showing(camera);
+	obs_source_filter_add(camera, filter);
+	settle();
+	const auto alpha_at = [](const Frame &frame, uint32_t x, uint32_t y) {
+		return pixel(frame, x, y)[3];
+	};
+	const Frame by_hand = capture(camera);
+	sheets.emplace_back("Dark subject, tuned by hand", by_hand);
+	expect(issues, alpha_at(by_hand, 80, 70) < 128,
+	       "dark fixture: the default thresholds key out a dark subject on a violet screen");
+
+	configure(filter, [](obs_data_t *d) { obs_data_set_bool(d, "auto_tune", true); });
+	QElapsedTimer timer;
+	timer.start();
+	Probe tuned;
+	do {
+		capture(camera);
+		tuned = probe(filter);
+		QCoreApplication::processEvents();
+		QThread::msleep(20);
+	} while (!tuned.tuned && timer.elapsed() < 6000);
+	settle();
+	const Frame automatic = capture(camera);
+	sheets.emplace_back("Tuned from the screen", automatic);
+	printf("Smart Key tuning: similarity=%.3f luma tolerance=%.3f luma softness=%.3f\n", tuned.similarity,
+	       tuned.luma_tolerance, tuned.luma_softness);
+	expect(issues, tuned.tuned && tuned.luma_tolerance < 0.9,
+	       "the screen is measured and luma protection is tuned");
+	expect(issues, alpha_at(automatic, 80, 70) >= 250 && alpha_at(automatic, 60, 85) >= 250,
+	       "tuned from the screen the dark subject is opaque");
+	expect(issues, alpha_at(automatic, 30, 30) <= 4 && alpha_at(automatic, 140, 8) <= 4,
+	       "tuned from the screen the screen stays transparent");
+	const int edge = alpha_at(automatic, 53, 60);
+	expect(issues, edge > 10 && edge < 245, "a half-covered edge pixel is kept partly");
+	expect(issues, alpha_at(automatic, 14, 60) >= 128 && alpha_at(automatic, 80, 60) <= 128,
+	       "fixture: with Remove specks off the speck and the hole are in the matte");
+	obs_data_t *saved = obs_source_get_settings(filter);
+	expect(issues, obs_data_has_user_value(saved, "tuned_luma"), "the tuning is saved with the filter");
+	obs_data_release(saved);
+
+	configure(filter, [](obs_data_t *d) { obs_data_set_double(d, "clean", 4.0); });
+	const Frame cleaned = capture(camera);
+	sheets.emplace_back("Remove specks 4 px", cleaned);
+	expect(issues, alpha_at(cleaned, 14, 60) <= 8 && alpha_at(cleaned, 80, 60) >= 247,
+	       "Remove specks takes out the speck and fills the hole");
+	expect(issues, alpha_at(cleaned, 80, 70) >= 250 && alpha_at(cleaned, 30, 30) <= 4,
+	       "Remove specks leaves the subject and the screen as they were");
+
+	configure(filter, [](obs_data_t *d) { obs_data_set_bool(d, "invert_matte", true); });
+	const Frame inverted = capture(camera);
+	sheets.emplace_back("Invert matte", inverted);
+	expect(issues, alpha_at(inverted, 80, 70) <= 5 && alpha_at(inverted, 30, 30) >= 250,
+	       "Invert matte keeps the screen and removes the subject");
+	configure(filter, [](obs_data_t *d) { obs_data_set_bool(d, "invert_matte", false); });
+
+	configure(filter, [](obs_data_t *d) {
+		obs_data_set_bool(d, "auto_tune", false);
+		obs_data_set_double(d, "clean", 0.0);
+	});
+	obs_data_t *off = obs_source_get_settings(filter);
+	expect(issues, obs_data_get_double(off, "luma_tolerance") < 90.0,
+	       "switching tuning off starts the sliders from the tuned values");
+	obs_data_release(off);
+	const Frame kept = capture(camera);
+	expect(issues, alpha_at(kept, 80, 70) >= 250, "the subject stays solid once tuning is switched off");
+
+	obs_source_filter_remove(camera, filter);
+	obs_source_dec_showing(camera);
+	obs_source_release(filter);
+	obs_source_release(camera);
+}
+
+// Custom spill: a chosen spill colour is removed instead of the key colour,
+// and the removed amount can be turned into a chosen colour.
+inline void check_spill_colours(QStringList &issues, Fixture &fixture, std::vector<std::pair<QString, Frame>> &sheets)
+{
+	fixture.color(kGreen);
+	configure(fixture.filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "color_mode", 1);
+		obs_data_set_int(d, "key_color", kGreen);
+		obs_data_set_string(d, "background_source", "");
+		obs_data_set_double(d, "spill_strength", 100.0);
+	});
+	const Frame neutral = capture(fixture.source);
+	const auto spilled = pixel(neutral, 102, 60);
+	configure(fixture.filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "spill_color_mode", 1);
+		obs_data_set_int(d, "spill_color", kMagenta);
+	});
+	const Frame other = capture(fixture.source);
+	const auto left = pixel(other, 102, 60);
+	expect(issues, left[1] > spilled[1] + 4, "a custom spill colour leaves the key colour's spill alone");
+	configure(fixture.filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "spill_color_mode", 0);
+		obs_data_set_int(d, "spill_replace", 1);
+		obs_data_set_int(d, "spill_replace_color", 0xff4d99ffu);
+	});
+	const Frame warm = capture(fixture.source);
+	sheets.emplace_back("Spill replaced with a warm colour", warm);
+	const auto warmed = pixel(warm, 102, 60);
+	expect(issues, warmed[0] > spilled[0] + 4 && warmed[2] < spilled[2],
+	       "replaced spill turns the removed cast warm");
+	expect(issues, pixel(warm, 60, 38) == pixel(neutral, 60, 38),
+	       "replacing spill leaves skin without spill as it was");
+	configure(fixture.filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "spill_replace", 0);
+		obs_data_set_double(d, "spill_strength", 0.0);
+	});
+}
+
 // Even out uneven lighting: a screen whose hue drifts across it keys evenly
 // against the screen colour map, the subject stays, and off is as before.
 inline void check_even_light(QStringList &issues, const QString &capture_path)
@@ -594,6 +779,8 @@ inline void check_even_light(QStringList &issues, const QString &capture_path)
 	obs_data_set_int(settings, "color_mode", 1);
 	obs_data_set_int(settings, "key_color", kUnevenMiddle);
 	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_bool(settings, "auto_tune", false);
+	obs_data_set_double(settings, "clean", 0.0);
 	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key even light filter", settings);
 	obs_data_release(settings);
 	if (!camera || !filter) {
@@ -969,6 +1156,8 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 	check_background_cycles(issues, fixture);
 	check_scene_input(issues);
 	check_even_light(issues, capture_path);
+	check_spill_colours(issues, fixture, sheets);
+	check_automatic_quality(issues, sheets);
 	expect(issues, save_sheet(capture_path, sheets), "genuine rendered contact sheet is saved");
 	const Probe final = probe(fixture.filter);
 	printf("Smart Key sample counts: issued=%lld completed=%lld pending=%lld skipped=%lld rejected=%lld\n",
