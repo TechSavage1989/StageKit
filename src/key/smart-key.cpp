@@ -54,6 +54,46 @@ enum class ColorMode { Automatic = 0, Manual = 1 };
 enum class ViewMode { Final = 0, Matte = 1, Spill = 2, Plate = 3 };
 enum class SpillColor { Key = 0, Custom = 1 };
 enum class SpillReplace { Neutral = 0, Custom = 1 };
+enum class Status { Waiting, NoScreen, Weak, Ready, Manual, NoSampling, Unavailable };
+enum class TuneStatus { Off, Waiting, NotFound, HeldBack, Ready };
+
+const char *status_text(Status status)
+{
+	switch (status) {
+	case Status::NoScreen:
+		return "SmartKey.Status.NoScreen";
+	case Status::Weak:
+		return "SmartKey.Status.Weak";
+	case Status::Ready:
+		return "SmartKey.Status.Ready";
+	case Status::Manual:
+		return "SmartKey.Status.Manual";
+	case Status::NoSampling:
+		return "SmartKey.Status.NoSampling";
+	case Status::Unavailable:
+		return "SmartKey.Status.Unavailable";
+	case Status::Waiting:
+		break;
+	}
+	return "SmartKey.Status.Waiting";
+}
+
+const char *tune_text(TuneStatus status)
+{
+	switch (status) {
+	case TuneStatus::Off:
+		return "SmartKey.Tune.Off";
+	case TuneStatus::NotFound:
+		return "SmartKey.Tune.NotFound";
+	case TuneStatus::HeldBack:
+		return "SmartKey.Tune.HeldBack";
+	case TuneStatus::Ready:
+		return "SmartKey.Tune.Ready";
+	case TuneStatus::Waiting:
+		break;
+	}
+	return "SmartKey.Tune.Waiting";
+}
 // How quickly tuned thresholds follow a new measurement, in seconds.
 constexpr float kTuneFollowSeconds = 1.5f;
 
@@ -401,7 +441,8 @@ public:
 			obs_source_get_proc_handler(source_),
 			"void smart_key_probe(out bool ready, out bool detected, out float confidence, out int key_color, "
 			"out int issued, out int completed, out int pending, out int skipped, out int rejected, out int plates, "
-			"out bool tuned, out float similarity, out float luma_tolerance, out float luma_softness)",
+			"out bool tuned, out float similarity, out float luma_tolerance, out float luma_softness, out int status, "
+			"out int tune_status)",
 			[](void *data, calldata_t *call) { static_cast<SmartKey *>(data)->probe(call); }, this);
 	}
 
@@ -505,6 +546,13 @@ public:
 		synchronize(*s);
 		Detector::Result result;
 		if (detector_ && detector_->take(result)) {
+			if (result.generation == generation_) {
+				++looked_;
+				if (result.detecting && !result.detection.valid)
+					++no_screen_;
+				if (!result.tuning.valid && (!result.detecting || result.detection.valid))
+					++tune_missed_;
+			}
 			const bool locked = !forced_ && temporal_.detected() &&
 					    (s->mode == ColorMode::Manual || !s->continuous);
 			bool used = false;
@@ -519,6 +567,7 @@ public:
 				++completed_;
 				confidence_ = result.detection.confidence;
 				detected_ = true;
+				weak_ = key::key_reach(result.detection.color) < key::kWeakReach;
 				const bool manual_request = forced_ && s->mode == ColorMode::Manual;
 				forced_ = false;
 				obs_data_t *saved = obs_source_get_settings(source_);
@@ -537,6 +586,7 @@ public:
 		}
 		advance_tuning(seconds);
 		active_color_ = pack(temporal_.advance(seconds));
+		report(*s, seconds);
 		const bool use_background = s->wrap > 0.0f && s->view == ViewMode::Final &&
 					    obs_source_enabled(source_) && !s->background.empty();
 		if (use_background) {
@@ -585,10 +635,13 @@ public:
 		const auto s = config();
 		synchronize(*s);
 		if (width_ != w || height_ != h) {
+			// The thumbnail is the whole picture whatever its size, so a
+			// sample in flight stays good. A source whose size changes now and
+			// then (a filter before this one gliding, a capture changing mode)
+			// must not throw every sample away: only the screen map restarts.
 			width_ = w;
 			height_ = h;
-			++generation_;
-			last_polled_ = UINT64_MAX;
+			plate_valid_ = false;
 		}
 		// Never cache this across draws: Standby/Morph may supply a different
 		// image through the very same filter twice within one OBS video frame.
@@ -670,6 +723,7 @@ private:
 				confidence_ = 0.0f;
 			forced_ = false;
 			tuned_ = false;
+			reset_report();
 			active_color_ = pack(fallback);
 		}
 		const uint64_t request = requests_.load();
@@ -679,6 +733,7 @@ private:
 			forced_ = true;
 			detected_ = false;
 			tuned_ = false;
+			reset_report();
 		}
 	}
 
@@ -689,6 +744,7 @@ private:
 		if (first || !tuning_.valid)
 			tuning_ = t;
 		tuned_ = true;
+		held_back_ = t.held_back;
 		obs_data_t *saved = obs_source_get_settings(source_);
 		obs_data_set_double(saved, "tuned_similarity", t.similarity);
 		obs_data_set_double(saved, "tuned_smoothness", t.smoothness);
@@ -713,6 +769,69 @@ private:
 		follow(tuning_.luma_softness, tuning_target_.luma_softness);
 	}
 
+	void reset_report()
+	{
+		looked_ = 0;
+		no_screen_ = 0;
+		tune_missed_ = 0;
+		weak_ = false;
+		held_back_ = false;
+		waited_ = 0.0f;
+		said_waiting_ = false;
+	}
+
+	// The window's two status lines follow what the filter finds, and when no
+	// screen colour has been found for a while the log says why, once.
+	void report(const Settings &s, float seconds)
+	{
+		const Status status = current_status(s);
+		const TuneStatus tune = current_tune_status(s);
+		since_refresh_ += std::isfinite(seconds) ? std::max(seconds, 0.0f) : 0.0f;
+		if ((status != status_.load() || tune != tune_status_.load()) && since_refresh_ >= 0.5f) {
+			status_ = status;
+			tune_status_ = tune;
+			since_refresh_ = 0.0f;
+			obs_source_update_properties(source_);
+		}
+		const bool waiting = s.mode == ColorMode::Automatic && !detected_ && issued_ > 0;
+		waited_ = waiting ? waited_ + std::max(seconds, 0.0f) : 0.0f;
+		if (waiting && waited_ >= 10.0f && !said_waiting_) {
+			said_waiting_ = true;
+			obs_log(LOG_INFO,
+				"Smart Key '%s': no screen colour found after %.0f s (samples taken %lld, looked at %lld, "
+				"no single colour round the edges %lld, discarded %lld, skipped %lld, in flight %lld)",
+				obs_source_get_name(source_), double(waited_), issued_.load(), looked_.load(),
+				no_screen_.load(), rejected_.load(), skipped_.load(), pending_.load());
+		}
+	}
+
+	Status current_status(const Settings &s) const
+	{
+		if (!ready_)
+			return Status::Unavailable;
+		if (!auto_available_)
+			return Status::NoSampling;
+		if (detected_)
+			return weak_ ? Status::Weak : Status::Ready;
+		if (s.mode == ColorMode::Manual && !forced_)
+			return Status::Manual;
+		return no_screen_ >= 2 ? Status::NoScreen : Status::Waiting;
+	}
+
+	TuneStatus current_tune_status(const Settings &s) const
+	{
+		if (!s.auto_tune)
+			return TuneStatus::Off;
+		if (tuned_)
+			return held_back_ ? TuneStatus::HeldBack : TuneStatus::Ready;
+		return tune_missed_ >= 2 ? TuneStatus::NotFound : TuneStatus::Waiting;
+	}
+
+public:
+	Status status() const { return status_; }
+	TuneStatus tune_status() const { return tune_status_; }
+
+private:
 	void poll_readbacks()
 	{
 		if (last_polled_ == frame_)
@@ -1020,6 +1139,8 @@ private:
 		calldata_set_float(call, "similarity", tuning_.similarity);
 		calldata_set_float(call, "luma_tolerance", tuning_.luma_tolerance);
 		calldata_set_float(call, "luma_softness", tuning_.luma_softness);
+		calldata_set_int(call, "status", int(status_.load()));
+		calldata_set_int(call, "tune_status", int(tune_status_.load()));
 	}
 
 	obs_source_t *source_;
@@ -1029,6 +1150,12 @@ private:
 	std::atomic<float> confidence_{0.0f};
 	std::atomic<uint32_t> active_color_{0xff00ff00u};
 	std::atomic<long long> issued_{0}, completed_{0}, pending_{0}, skipped_{0}, rejected_{0}, plates_made_{0};
+	std::atomic<long long> looked_{0}, no_screen_{0}, tune_missed_{0};
+	std::atomic<bool> weak_{false}, held_back_{false};
+	std::atomic<Status> status_{Status::Waiting};
+	std::atomic<TuneStatus> tune_status_{TuneStatus::Waiting};
+	float since_refresh_ = 0.0f, waited_ = 0.0f;
+	bool said_waiting_ = false;
 	Effect effect_;
 	std::unique_ptr<key::MatteProvider> matte_;
 	std::unique_ptr<Detector> detector_;
@@ -1115,13 +1242,7 @@ obs_properties_t *get_properties(void *data)
 	auto *interval = obs_properties_add_int_slider(color, "sample_every", obs_module_text("SmartKey.SampleEvery"),
 						       6, 120, 1);
 	set_tip(interval, obs_module_text("SmartKey.SampleEvery.Tip"));
-	const char *status = !self || self->detected() ? "SmartKey.Status.Ready" : "SmartKey.Status.Waiting";
-	if (self && !self->automatic() && !self->detected())
-		status = "SmartKey.Status.Manual";
-	if (self && !self->auto_available())
-		status = "SmartKey.Status.NoSampling";
-	if (self && !self->ready())
-		status = "SmartKey.Status.Unavailable";
+	const char *status = status_text(self ? self->status() : Status::Waiting);
 	auto *info = obs_properties_add_text(color, "detection_status", obs_module_text(status), OBS_TEXT_INFO);
 	obs_property_text_set_info_word_wrap(info, true);
 	auto *detect = obs_properties_add_button2(
@@ -1139,10 +1260,9 @@ obs_properties_t *get_properties(void *data)
 	auto *tune = obs_properties_add_bool(matte, "auto_tune", obs_module_text("SmartKey.AutoTune"));
 	set_tip(tune, obs_module_text("SmartKey.AutoTune.Tip"));
 	obs_property_set_modified_callback(tune, tune_changed);
-	auto *tune_info = obs_properties_add_text(matte, "tune_status",
-						  obs_module_text(self && self->tuned() ? "SmartKey.Tune.Ready"
-											: "SmartKey.Tune.Waiting"),
-						  OBS_TEXT_INFO);
+	auto *tune_info = obs_properties_add_text(
+		matte, "tune_status", obs_module_text(tune_text(self ? self->tune_status() : TuneStatus::Waiting)),
+		OBS_TEXT_INFO);
 	obs_property_text_set_info_word_wrap(tune_info, true);
 	slider(matte, "similarity", "SmartKey.Similarity", 0, 100, 0.1, "%");
 	slider(matte, "smoothness", "SmartKey.Smoothness", 0, 100, 0.1, "%");

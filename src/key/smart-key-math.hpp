@@ -169,6 +169,24 @@ inline bool crop_contains(Crop crop, float x, float y)
 	return x >= crop.left && x < 1.0f - crop.right && y >= crop.top && y < 1.0f - crop.bottom;
 }
 
+// How far a key colour lies from the colours a subject is made of: grey
+// (shirts, hair, shadows) and skin. Measured in the keyer's own normalized
+// chroma. A green or blue screen is far from both (about 0.3 to 0.4); a painted
+// wall (olive, beige) can be closer to skin than skin is to grey. The keyer can
+// only remove colours nearer the key than this without eating the subject.
+inline float key_reach(Rgb key)
+{
+	const Chroma k = chroma(key);
+	float reach = std::sqrt(k.cb * k.cb + k.cr * k.cr);
+	for (const Rgb skin : {Rgb{0.87f, 0.70f, 0.60f}, Rgb{0.78f, 0.59f, 0.47f}, Rgb{0.45f, 0.30f, 0.22f}})
+		reach = std::min(reach, chroma_distance(k, chroma(skin)));
+	return reach;
+}
+
+// Under this reach a backdrop is a weak key: the thresholds are held back so the
+// subject stays solid, and the window says why the wall is not removed cleanly.
+inline constexpr float kWeakReach = 0.12f;
+
 struct Detection {
 	Rgb color{0.0f, 1.0f, 0.0f};
 	float confidence = 0.0f;
@@ -301,6 +319,9 @@ inline Detection detect_key_rgba(const uint8_t *data, uint32_t width, uint32_t h
 struct Tuning {
 	float similarity = 0.10f, smoothness = 0.08f, luma_tolerance = 1.0f, luma_softness = 0.08f;
 	bool valid = false;
+	// The screen's own spread reached past what the key colour allows (see
+	// key_reach): the thresholds were held back to keep the subject.
+	bool held_back = false;
 };
 
 inline Tuning tune_rgba(const uint8_t *data, uint32_t width, uint32_t height, size_t stride, Rgb key, Crop crop = {})
@@ -370,8 +391,21 @@ inline Tuning tune_rgba(const uint8_t *data, uint32_t width, uint32_t height, si
 	Tuning t;
 	t.similarity = std::clamp(spread * 1.2f + 0.015f, 0.04f, 0.20f);
 	t.smoothness = std::clamp(t.similarity * 0.6f + 0.02f, 0.04f, 0.12f);
+	// Never reach as far as grey or skin: on a weak backdrop (a painted wall)
+	// the screen's spread alone would take the subject with it.
+	const float limit = key_reach(key) * 0.75f;
+	if (t.similarity + t.smoothness > limit) {
+		t.similarity = std::max(0.012f, limit * 0.55f);
+		t.smoothness = std::max(0.008f, limit - t.similarity);
+		t.held_back = true;
+	}
 	const float deviation = std::max({key_luma - darkest, brightest - key_luma, 0.0f});
 	t.luma_tolerance = std::clamp(deviation * 1.25f + 0.03f, 0.05f, 1.0f);
+	// Held back, chroma alone cannot tell a dark subject (a black shirt, hair:
+	// their normalized chroma is mostly noise) from the screen's dim corners,
+	// so darkness protects them: the deepest shadows on the wall are given up.
+	if (t.held_back)
+		t.luma_tolerance = std::min(t.luma_tolerance, std::max(key_luma * 0.65f, 0.05f));
 	// From the tolerance up to most of the way to black: a pixel half subject,
 	// half screen (a hair strand) is kept in part rather than all or nothing.
 	t.luma_softness = std::clamp((key_luma - t.luma_tolerance) * 0.7f, t.smoothness, 0.35f);

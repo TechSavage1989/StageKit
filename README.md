@@ -1888,7 +1888,10 @@ OpenGL, existing source transparency, changing input, auto detection and backgro
    differently or a slightly different colour, tick **Even out uneven lighting**. To tune by
    hand, untick **Tune from the screen**: the sliders start from the measured values. Raise
    **Similarity** only enough to remove screen wrinkles and uneven colour, and lower **Luma
-   tolerance** if a dark subject shows through.
+   tolerance** if a dark subject shows through. On a backdrop that is not a keying screen (a
+   painted wall, say) the window says the colour is a weak key: tuning is held back so you stay
+   solid, and the wall's darkest and most skin-like parts may stay. A green or blue screen keys
+   far better.
 3. Adjust **Smoothness** for hair and motion edges. Start with the default one-pixel
    **Edge feather**. A small positive **Choke / expand** can remove a remaining fringe;
    a negative value restores coverage at thin edges.
@@ -1913,7 +1916,7 @@ An unevenly lit screen keyed with one colour, then with **Even out uneven lighti
 | Sample every N frames | 12 | Request a 96 by 54 sample at this interval. Busy GPU samples are skipped. |
 | Similarity | 10% | Width of the fully removed colour range in normalized Rec.709 chroma. Higher values remove more. |
 | Smoothness | 8% | Soft transition outside that range. Higher values retain more partially transparent coverage. |
-| Tune from the screen | On | Measure the screen in the 96 by 54 sample and set Similarity, Smoothness and Luma tolerance from how much its colour and brightness vary, with a soft brightness edge so hair keeps partial coverage. Measured when a key colour is found or chosen and followed with Follow lighting changes. The three sliders are hidden while it is on; switching it off starts them from the tuned values. |
+| Tune from the screen | On | Measure the screen in the 96 by 54 sample and set Similarity, Smoothness and Luma tolerance from how much its colour and brightness vary, with a soft brightness edge so hair keeps partial coverage. Measured when a key colour is found or chosen and followed with Follow lighting changes. On a weak key colour (one close to skin and grey, such as a painted wall) the thresholds are held back so the subject stays solid. The three sliders are hidden while it is on; switching it off starts them from the tuned values. |
 | Remove specks up to | 4 px | Remove isolated spots of matte on the screen and fill small holes in the subject up to this size, looking at a ring of eight samples around each pixel. Edges joined to the subject are kept. 0 turns it off. |
 | Invert matte | Off | Keep the screen colour and remove everything else, for example to place a picture inside a screen. |
 | Even out uneven lighting | Off | Learn the screen's own colour across the picture (a 32 by 18 map, filled in behind the subject from the screen around it and following changes of light), and judge each pixel and its spill against the screen's colour there. For screens lit unevenly or drifting in hue from side to side. |

@@ -397,6 +397,81 @@ void tuning_tests()
 	      "no screen in view: no tuning");
 }
 
+// A room with no screen: an olive painted wall, lit unevenly (bright above the
+// subject, dim in the corners), clutter at both sides and a dark chair. The
+// reported fault: tuned from such a wall, the key removed the subject's face,
+// hair and shirt with it, as the wall's colour lies close to skin and grey.
+Rgb room_pixel(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+	const float u = ((float)x + 0.5f) / (float)width, v = ((float)y + 0.5f) / (float)height;
+	const float du = u - 0.45f, dv = v - 0.05f;
+	const float lit = 0.40f + 0.75f * std::exp(-(du * du * 6.0f + dv * dv * 4.0f));
+	Rgb value{0.36f * lit, 0.33f * lit, 0.15f * lit};
+	// Clutter on both sides below the wall's top: papers, a red bag, a towel.
+	if (u < 0.16f && v > 0.40f)
+		value = ((x / 3 + y / 2) % 3 == 0) ? Rgb{0.80f, 0.78f, 0.72f} : Rgb{0.25f, 0.20f, 0.16f};
+	if (u > 0.86f && v > 0.50f)
+		value = ((x / 2 + y / 3) % 2 == 0) ? Rgb{0.45f, 0.06f, 0.08f} : Rgb{0.10f, 0.08f, 0.07f};
+	// A dark chair behind the subject, then the subject: hair, face, shirt.
+	if (u > 0.40f && u < 0.70f && v > 0.30f)
+		value = {0.06f, 0.06f, 0.07f};
+	const float fu = (u - 0.52f) / 0.10f, fv = (v - 0.42f) / 0.20f;
+	if (fu * fu + fv * fv < 1.0f)
+		value = {0.55f, 0.41f, 0.32f};
+	else if (fu * fu + (fv + 0.35f) * (fv + 0.35f) < 1.35f && v < 0.42f)
+		value = {0.12f, 0.08f, 0.06f};
+	if (v > 0.66f && u > 0.33f && u < 0.75f)
+		value = {0.07f, 0.07f, 0.06f};
+	return value;
+}
+
+void room_tests()
+{
+	Image image;
+	for (uint32_t y = 0; y < Image::height; ++y)
+		for (uint32_t x = 0; x < Image::width; ++x)
+			image.pixel(x, y, room_pixel(x, y, Image::width, Image::height));
+	const Detection found = image.detect();
+	check(found.valid && found.color.r > found.color.b && found.color.g > found.color.b,
+	      "room: the olive wall is found as the backdrop");
+	check(key_reach(found.color) < kWeakReach, "room: an olive wall is a weak key colour");
+	check(key_reach({0.12f, 0.80f, 0.10f}) > 0.3f && key_reach({0.10f, 0.22f, 0.90f}) > 0.25f &&
+		      key_reach({0.36f, 0.30f, 0.98f}) > kWeakReach,
+	      "green, blue and violet screens are not weak");
+	const Tuning t = tune_rgba(image.data.data(), Image::width, Image::height, image.stride, found.color);
+	check(t.valid && t.held_back, "room: tuning is held back on the weak backdrop");
+	KeySettings s;
+	s.key = found.color;
+	s.similarity = t.similarity;
+	s.smoothness = t.smoothness;
+	s.luma_tolerance = t.luma_tolerance;
+	s.luma_softness = t.luma_softness;
+	const Rgb face{0.55f, 0.41f, 0.32f}, light_face{0.78f, 0.59f, 0.47f}, hair{0.12f, 0.08f, 0.06f},
+		shirt{0.07f, 0.07f, 0.06f};
+	check(alpha(face, s) > 0.99f && alpha(light_face, s) > 0.99f, "room: the face stays solid");
+	check(alpha(hair, s) > 0.99f && alpha(shirt, s) > 0.99f, "room: dark hair and a black shirt stay solid");
+	unsigned wall = 0, cleared = 0;
+	for (uint32_t y = 0; y < Image::height; ++y)
+		for (uint32_t x = 0; x < Image::width; ++x) {
+			const float u = ((float)x + 0.5f) / (float)Image::width;
+			const float v = ((float)y + 0.5f) / (float)Image::height;
+			if (u < 0.16f || u > 0.86f || v > 0.30f)
+				continue;
+			const Rgb at = room_pixel(x, y, Image::width, Image::height);
+			const float lit = luminance(at) / luminance(found.color);
+			if (lit < 0.7f || lit > 1.3f)
+				continue;
+			++wall;
+			cleared += alpha(at, s) < 0.05f ? 1u : 0u;
+		}
+	check(wall > 100 && (float)cleared > (float)wall * 0.9f, "room: the wall at the key's brightness is removed");
+	KeySettings eager = s;
+	eager.similarity = 0.10f;
+	eager.smoothness = 0.08f;
+	eager.luma_tolerance = 0.30f;
+	check(alpha(face, eager) < 0.5f, "room fixture: thresholds not held back would take the face (beta267)");
+}
+
 void spill_colour_tests()
 {
 	KeySettings s;
@@ -426,6 +501,7 @@ int main()
 	temporal_tests();
 	tuning_tests();
 	spill_colour_tests();
+	room_tests();
 	if (failures) {
 		std::fprintf(stderr, "%u of %u Smart Key math checks failed\n", failures, checks);
 		return 1;

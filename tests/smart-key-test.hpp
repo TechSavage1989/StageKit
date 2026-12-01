@@ -86,8 +86,52 @@ inline Frame dark_picture()
 	return pixels;
 }
 
-inline Frame picture(uint32_t color, bool solid = false, bool uneven = false, bool dark = false)
+// No screen at all: an olive painted wall lit unevenly, clutter at both sides,
+// a dark chair and a subject with a face, dark hair and a black shirt (the
+// reported room, made generic). Its colour is a weak key.
+inline constexpr math::Rgb kRoomFace{0.55f, 0.41f, 0.32f};
+
+inline math::Rgb room_pixel(uint32_t x, uint32_t y)
 {
+	const float u = (float(x) + 0.5f) / float(kWidth), v = (float(y) + 0.5f) / float(kHeight);
+	const float du = u - 0.45f, dv = v - 0.05f;
+	const float lit = 0.40f + 0.75f * std::exp(-(du * du * 6.0f + dv * dv * 4.0f));
+	math::Rgb value{0.36f * lit, 0.33f * lit, 0.15f * lit};
+	if (u < 0.16f && v > 0.40f)
+		value = ((x / 3 + y / 2) % 3 == 0) ? math::Rgb{0.80f, 0.78f, 0.72f} : math::Rgb{0.25f, 0.20f, 0.16f};
+	if (u > 0.86f && v > 0.50f)
+		value = ((x / 2 + y / 3) % 2 == 0) ? math::Rgb{0.45f, 0.06f, 0.08f} : math::Rgb{0.10f, 0.08f, 0.07f};
+	if (u > 0.40f && u < 0.70f && v > 0.30f)
+		value = {0.06f, 0.06f, 0.07f};
+	const float fu = (u - 0.52f) / 0.10f, fv = (v - 0.42f) / 0.20f;
+	if (fu * fu + fv * fv < 1.0f)
+		value = kRoomFace;
+	else if (fu * fu + (fv + 0.35f) * (fv + 0.35f) < 1.35f && v < 0.42f)
+		value = {0.12f, 0.08f, 0.06f};
+	if (v > 0.66f && u > 0.33f && u < 0.75f)
+		value = {0.07f, 0.07f, 0.06f};
+	return value;
+}
+
+inline Frame room_picture()
+{
+	Frame pixels(size_t(kWidth) * kHeight * 4);
+	for (uint32_t y = 0; y < kHeight; ++y)
+		for (uint32_t x = 0; x < kWidth; ++x) {
+			const math::Rgb value = room_pixel(x, y);
+			const size_t at = (size_t(y) * kWidth + x) * 4;
+			pixels[at] = byte(value.r);
+			pixels[at + 1] = byte(value.g);
+			pixels[at + 2] = byte(value.b);
+			pixels[at + 3] = 255;
+		}
+	return pixels;
+}
+
+inline Frame picture(uint32_t color, bool solid = false, bool uneven = false, bool dark = false, bool room = false)
+{
+	if (room)
+		return room_picture();
 	if (dark)
 		return dark_picture();
 	Frame pixels(size_t(kWidth) * kHeight * 4);
@@ -135,7 +179,7 @@ inline Frame picture(uint32_t color, bool solid = false, bool uneven = false, bo
 
 struct Picture {
 	std::atomic<uint32_t> color{kGreen};
-	bool solid = false, uneven = false, dark = false;
+	bool solid = false, uneven = false, dark = false, room = false;
 	gs_texture_t *texture = nullptr;
 	uint32_t drawn_color = 0;
 };
@@ -158,6 +202,7 @@ inline void register_picture()
 		state->solid = obs_data_get_bool(settings, "solid");
 		state->uneven = obs_data_get_bool(settings, "uneven");
 		state->dark = obs_data_get_bool(settings, "dark");
+		state->room = obs_data_get_bool(settings, "room");
 		// A direct fixture control allows two distinct input draws in one
 		// video frame without waiting for OBS's deferred settings update.
 		proc_handler_add(
@@ -185,7 +230,7 @@ inline void register_picture()
 		auto *state = static_cast<Picture *>(data);
 		const uint32_t color = state->color.load();
 		if (!state->texture || state->drawn_color != color) {
-			const Frame pixels = picture(color, state->solid, state->uneven, state->dark);
+			const Frame pixels = picture(color, state->solid, state->uneven, state->dark, state->room);
 			const uint8_t *planes[] = {pixels.data()};
 			gs_texture_destroy(state->texture);
 			state->texture = gs_texture_create(kWidth, kHeight, GS_RGBA, 1, planes, 0);
@@ -301,6 +346,7 @@ struct Probe {
 	long long issued = 0, completed = 0, pending = 0, skipped = 0, rejected = 0, plates = 0;
 	bool tuned = false;
 	double similarity = 0.0, luma_tolerance = 0.0, luma_softness = 0.0;
+	long long status = -1, tune_status = -1;
 };
 
 inline Probe probe(obs_source_t *filter)
@@ -323,6 +369,8 @@ inline Probe probe(obs_source_t *filter)
 		result.similarity = calldata_float(&call, "similarity");
 		result.luma_tolerance = calldata_float(&call, "luma_tolerance");
 		result.luma_softness = calldata_float(&call, "luma_softness");
+		result.status = calldata_int(&call, "status");
+		result.tune_status = calldata_int(&call, "tune_status");
 		calldata_free(&call);
 	});
 	return result;
@@ -721,6 +769,77 @@ inline void check_automatic_quality(QStringList &issues, std::vector<std::pair<Q
 	const Frame kept = capture(camera);
 	expect(issues, alpha_at(kept, 80, 70) >= 250, "the subject stays solid once tuning is switched off");
 
+	obs_source_filter_remove(camera, filter);
+	obs_source_dec_showing(camera);
+	obs_source_release(filter);
+	obs_source_release(camera);
+}
+
+// A room with no screen, in Automatic as a new filter comes: the wall is found
+// and said to be weak, tuning is held back, the subject stays solid and the
+// wall at the key's brightness is removed. Up to beta267 the face, hair and
+// shirt went with the wall.
+inline void check_room(QStringList &issues, std::vector<std::pair<QString, Frame>> &sheets)
+{
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_bool(settings, "room", true);
+	auto *camera = obs_source_create_private("stagekit_test_smart_key_picture", "Smart Key room", settings);
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_double(settings, "feather", 0.0);
+	obs_data_set_double(settings, "clean", 0.0);
+	obs_data_set_double(settings, "spill_strength", 0.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key room filter", settings);
+	obs_data_release(settings);
+	if (!camera || !filter) {
+		expect(issues, false, "room fixture can be created");
+		obs_source_release(filter);
+		obs_source_release(camera);
+		return;
+	}
+	obs_source_inc_showing(camera);
+	obs_source_filter_add(camera, filter);
+	QElapsedTimer timer;
+	timer.start();
+	Probe found;
+	do {
+		capture(camera);
+		found = probe(filter);
+		QCoreApplication::processEvents();
+		QThread::msleep(20);
+	} while ((!found.detected || !found.tuned || found.status != 2 || found.tune_status != 3) &&
+		 timer.elapsed() < 8000);
+	settle();
+	const Frame keyed = capture(camera);
+	sheets.emplace_back("Olive wall, held back", keyed);
+	const auto key = rgb(found.key_color);
+	printf("Smart Key room: key=(%.3f, %.3f, %.3f) similarity=%.3f luma tolerance=%.3f status=%lld tune=%lld\n",
+	       key.r, key.g, key.b, found.similarity, found.luma_tolerance, found.status, found.tune_status);
+	expect(issues, found.detected && key.r > key.b && key.g > key.b, "room: the olive wall is found in Automatic");
+	expect(issues, found.status == 2, "room: the window says the backdrop is a weak key colour");
+	expect(issues, found.tuned && found.tune_status == 3, "room: tuning is held back and the window says so");
+	const auto alpha_at = [&](float u, float v) {
+		return pixel(keyed, uint32_t(u * float(kWidth)), uint32_t(v * float(kHeight)))[3];
+	};
+	expect(issues, alpha_at(0.52f, 0.42f) >= 250 && alpha_at(0.48f, 0.45f) >= 250, "room: the face stays solid");
+	expect(issues, alpha_at(0.52f, 0.25f) >= 250, "room: dark hair stays solid");
+	expect(issues, alpha_at(0.40f, 0.85f) >= 250 && alpha_at(0.65f, 0.80f) >= 250,
+	       "room: the black shirt stays solid");
+	unsigned wall = 0, cleared = 0;
+	for (uint32_t y = 0; y < kHeight; ++y)
+		for (uint32_t x = 0; x < kWidth; ++x) {
+			const float u = (float(x) + 0.5f) / float(kWidth), v = (float(y) + 0.5f) / float(kHeight);
+			if (u < 0.18f || u > 0.84f || v > 0.28f || (u > 0.38f && u < 0.66f && v > 0.12f))
+				continue;
+			const float lit = math::luminance(room_pixel(x, y)) / std::max(math::luminance(key), 0.01f);
+			if (lit < 0.7f || lit > 1.3f)
+				continue;
+			++wall;
+			cleared += pixel(keyed, x, y)[3] <= 12 ? 1u : 0u;
+		}
+	printf("Smart Key room: %u of %u wall pixels at the key's brightness removed\n", cleared, wall);
+	expect(issues, wall > 200 && float(cleared) > float(wall) * 0.85f,
+	       "room: the wall at the key's brightness is removed");
 	obs_source_filter_remove(camera, filter);
 	obs_source_dec_showing(camera);
 	obs_source_release(filter);
@@ -1158,6 +1277,7 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 	check_even_light(issues, capture_path);
 	check_spill_colours(issues, fixture, sheets);
 	check_automatic_quality(issues, sheets);
+	check_room(issues, sheets);
 	expect(issues, save_sheet(capture_path, sheets), "genuine rendered contact sheet is saved");
 	const Probe final = probe(fixture.filter);
 	printf("Smart Key sample counts: issued=%lld completed=%lld pending=%lld skipped=%lld rejected=%lld\n",

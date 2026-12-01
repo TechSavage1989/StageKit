@@ -564,6 +564,18 @@ the removed amount added back along the colour's CbCr direction, `balance`, no Y
 in the scalar math. New defaults apply to saved filters on purpose (OBS saves no default values);
 tests that need exact thresholds set `auto_tune` false and `clean` 0.
 
+*Weak backdrops* (beta268; the owner keyed an olive painted wall with clutter: beta267 found it and
+removed their face, hair and shirt with it). `key_reach` is a key colour's normalized-chroma
+distance to grey and three skin tones; under `kWeakReach` (0.12; green 0.40, blue 0.30, violet 0.20,
+olive 0.07) `tune_rgba` holds similarity + smoothness to three quarters of it and luma tolerance to
+0.65 of the key's luma (`held_back`), so the subject stays solid and the wall's darkest corners
+stay. The window's two status lines follow the filter live (`Status`, `TuneStatus`, refreshed at
+most every 0.5 s on a change): weak, no single colour found (`no_screen_`), the key colour not in
+the picture. After 10 s in Automatic without a colour the log gives the sample counts once. A
+change of the input's size no longer discards samples in flight (only the screen map restarts).
+A chroma key cannot cut a person from an ordinary room; the owner chose AI person segmentation
+as the next step (2026-12-01).
+
 ## Build and test
 
 Linux (needs `libobs-dev`, `qt6-base-dev`, `obs-studio`, `xvfb`, Python Pillow):
