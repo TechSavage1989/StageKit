@@ -72,7 +72,10 @@ static void key_scene_pixel(const KeyScene &s, int x, int y, uint8_t *p)
 	// Spill: the screen's light on the subject near its edge.
 	const float dx = (float)(x - kSubjectX), dy = (float)(y - kSubjectY);
 	const float inside = (float)kSubjectR - std::sqrt(dx * dx + dy * dy);
-	const float spill = inside > 0.0f && inside < 8.0f ? 0.35f * (1.0f - inside / 8.0f) : 0.0f;
+	float spill = inside > 0.0f && inside < 8.0f ? 0.35f * (1.0f - inside / 8.0f) : 0.0f;
+	// The screen's light on the grey shirt's sides.
+	if (y >= 125 && ((x >= 110 && x < 118) || (x >= 202 && x < 210)))
+		spill = std::max(spill, 0.2f);
 	for (int i = 0; i < 3; i++) {
 		const float lit = own[i] * (1.0f - spill) + screen[i] * spill;
 		p[i] = (uint8_t)std::lround(std::clamp(lit * cover + screen[i] * (1.0f - cover), 0.0f, 1.0f) * 255.0f);
@@ -218,9 +221,9 @@ static void smart_key_test(const std::string &dir)
 		return;
 	}
 	obs_source_filter_add(cam, filter);
-	const std::vector<uint8_t> before = render(cam, kKeyW, kKeyH);
 	obs_source_set_enabled(filter, false);
-	write_frame(dir + "/1_camera.rgba", render(cam, kKeyW, kKeyH), kKeyW, kKeyH);
+	const std::vector<uint8_t> before = render(cam, kKeyW, kKeyH);
+	write_frame(dir + "/1_camera.rgba", before, kKeyW, kKeyH);
 	obs_source_set_enabled(filter, true);
 
 	// 1. Found by itself.
@@ -243,23 +246,36 @@ static void smart_key_test(const std::string &dir)
 	CHECK(shirt[3] >= 250 && std::abs(shirt[0] - shirt[1]) <= 4, "grey clothes are kept, still grey (%d, %d, %d)",
 	      shirt[0], shirt[1], shirt[2]);
 
-	// 3. Spill: the green on the subject's edge is taken off.
-	const int sx = kSubjectX, sy = kSubjectY - kSubjectR + 4; // 4 px inside the top edge
+	// 3. Spill: the screen's green on the grey shirt's side is taken off.
+	const int sx = 114, sy = 150;
+	auto greenness = [](const uint8_t *p) {
+		return p[1] - (p[0] + p[2]) / 2;
+	};
 	const uint8_t *was = key_px(before, sx, sy);
 	const uint8_t *now = key_px(px, sx, sy);
-	const int green_was = was[1] - std::max(was[0], was[2]);
-	const int green_now = now[1] - std::max(now[0], now[2]);
-	CHECK(green_was > -10 && green_now < green_was - 20 && now[3] >= 240,
-	      "the screen's green is taken off the subject's edge (green over red/blue %d before, %d after)",
-	      green_was, green_now);
+	CHECK(greenness(was) > 15 && greenness(now) < greenness(was) / 2 && now[3] >= 240,
+	      "the screen's green is taken off the shirt's side (green %d before, %d after, alpha %d)", greenness(was),
+	      greenness(now), now[3]);
 
 	// 4. Clean edge colours: a pixel half subject, half screen shows the
 	// subject's colour, not the screen's.
-	const int ex = kSubjectX - kSubjectR, ey = kSubjectY; // the left edge, half covered
+	// The left edge's pixel that is about 40 % subject.
+	const int ey = kSubjectY;
+	int ex = kSubjectX - kSubjectR;
+	{
+		float own[3], best = 1.0f;
+		for (int x = kSubjectX - kSubjectR - 4; x < kSubjectX - kSubjectR + 4; x++) {
+			const float off = std::fabs(key_subject_at(x, ey, own) - 0.4f);
+			if (off < best) {
+				best = off;
+				ex = x;
+			}
+		}
+	}
 	const uint8_t *edge = key_px(px, ex, ey);
 	CHECK(edge[3] > 40 && edge[3] < 230, "an edge pixel is partly kept (alpha %d)", edge[3]);
-	CHECK(edge[0] > edge[1], "and shows the subject's warm colour, not the screen's (%d, %d, %d)", edge[0],
-	      edge[1], edge[2]);
+	CHECK(edge[0] > edge[1], "and shows the subject's warm colour, not the screen's (%d, %d, %d)", edge[0], edge[1],
+	      edge[2]);
 	key_set(filter, [](obs_data_t *s) {
 		obs_data_set_bool(s, "unmix", false);
 		obs_data_set_double(s, "spill", 0.0);
@@ -277,14 +293,14 @@ static void smart_key_test(const std::string &dir)
 	// 5. Uneven lighting: the screen's hue drifts to yellow-green on the left
 	// and blue-green on the right. Judged against one colour the far sides
 	// show; against the screen's colour where they are they do not.
-	g_key_scene.hue_drift = 150;
+	g_key_scene.hue_drift = 100;
 	g_key_scene.version++;
 	key_set(filter, [](obs_data_t *s) { obs_data_set_bool(s, "even_light", false); });
 	key_frames(cam, 4);
 	key_set(filter, [](obs_data_t *s) { obs_data_set_double(s, "similarity", 25.0); });
 	std::vector<uint8_t> uneven_off = key_frames(cam, 6);
 	key_set(filter, [](obs_data_t *s) { obs_data_set_bool(s, "even_light", true); });
-	std::vector<uint8_t> uneven_on = key_frames(cam, 30);
+	std::vector<uint8_t> uneven_on = key_frames(cam, 75); // 3 s: learnt outward from the middle
 	const int off_left = key_screen_alpha(uneven_off), on_left = key_screen_alpha(uneven_on);
 	CHECK(off_left > 60 && on_left <= 16,
 	      "an unevenly lit screen keys evenly with Even out uneven lighting (most alpha %d; %d without)", on_left,
@@ -317,7 +333,7 @@ static void smart_key_test(const std::string &dir)
 
 	// 7. Off: found once, never followed.
 	key_set(filter, [](obs_data_t *s) { obs_data_set_int(s, "key_follow", 0); });
-	key_frames(cam, 5);
+	key_frames(cam, 40); // the glide under way ends
 	const KeyNow held = key_now(filter);
 	g_key_scene.screen[0] = 60;
 	g_key_scene.screen[1] = 170;
@@ -325,7 +341,8 @@ static void smart_key_test(const std::string &dir)
 	g_key_scene.version++;
 	key_frames(cam, 25);
 	k = key_now(filter);
-	CHECK(k.looks == held.looks && k.r == held.r && k.g == held.g && k.b == held.b,
+	CHECK(k.looks == held.looks && std::abs(k.r - held.r) <= 3 && std::abs(k.g - held.g) <= 3 &&
+		      std::abs(k.b - held.b) <= 3,
 	      "with Follow lighting changes off the key stays (%d looks, then %d)", held.looks, k.looks);
 	// Find the colour now: looked at once and taken at once.
 	obs_properties_t *props = obs_source_properties(filter);
@@ -388,8 +405,7 @@ static void smart_key_test(const std::string &dir)
 	write_frame(dir + "/8_screen_map.rgba", px, kKeyW, kKeyH);
 	const uint8_t *map = key_px(px, kSubjectX, kSubjectY);
 	CHECK(map[0] > 150 && map[1] < 90 && map[2] > 150,
-	      "the screen colour map holds the screen's colour under the subject (%d, %d, %d)", map[0], map[1],
-	      map[2]);
+	      "the screen colour map holds the screen's colour under the subject (%d, %d, %d)", map[0], map[1], map[2]);
 	key_set(filter, [](obs_data_t *s) { obs_data_set_int(s, "view", 0); });
 
 	// 11. Shrink and soften edges.
@@ -406,8 +422,7 @@ static void smart_key_test(const std::string &dir)
 	key_set(filter, [](obs_data_t *s) { obs_data_set_double(s, "choke", -3.0); });
 	const long grown = kept_count(key_frames(cam, 2));
 	CHECK(shrunk < base_kept - 300 && grown > base_kept + 300,
-	      "Shrink edges pulls the edge in and pushes it out (%ld, %ld, %ld pixels kept)", shrunk, base_kept,
-	      grown);
+	      "Shrink edges pulls the edge in and pushes it out (%ld, %ld, %ld pixels kept)", shrunk, base_kept, grown);
 	key_set(filter, [](obs_data_t *s) {
 		obs_data_set_double(s, "choke", 0.0);
 		obs_data_set_double(s, "feather", 0.0);

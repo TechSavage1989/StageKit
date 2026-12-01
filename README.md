@@ -60,6 +60,9 @@ from hotkeys, or from the Stream Deck OBS Studio plugin's *Filter* and *Source* 
 - **Cropped View** (source): part of another source, such as your camera cropped square, as a source of
   its own. Filters on the view follow the crop, so no wrapper scene is needed.
 - **Zoom** (filter): zooms smoothly into a point of a source and back out.
+- **Smart Key** (filter): a chroma key for a green, blue or any coloured screen. It finds the screen's
+  colour by itself, keeps up as the lighting changes, keys an unevenly lit screen evenly and cleans the
+  screen's colour off edges and spill.
 - **Move Source** (filter): put it on your camera, once per spot. Each one is a Stream Deck key that moves
   the camera to a corner or to a spot you saved, in every scene the camera is in.
 - **Move Scene Item** runs moves already saved on a scene. Use Move Source when adding a new move.
@@ -2218,6 +2221,47 @@ turning it off zooms back out. It has a `StageKit: <the filter's name>: toggle` 
 | Easing curve / Easing direction | The curve the zoom follows |
 
 On a Stream Deck, use StageKit's own **Zoom** key, or the OBS Studio plugin's *Filter* key.
+
+### Smart Key
+
+Add **Source Filter: Smart Key (StageKit)** to a camera or video in front of a coloured screen. It removes
+the screen and leaves the person or object in front of it see-through all round, ready to put over anything.
+Compared with OBS's own Chroma Key:
+
+- **It finds the screen's colour by itself.** It looks at a small copy of the picture a few times a second
+  (never every frame), takes the most common strong colour, the picture's edges counting most, and glides
+  to it. *Green screen* and *Blue screen* look only near that colour, so they find the exact shade of your
+  screen; *Choose a colour* uses the colour you pick.
+- **It keeps up with the lighting.** As the light on the screen changes, the colour it keys follows.
+- **It keys an unevenly lit screen evenly.** It learns the screen's colour in each part of the picture
+  from the screen around it, filled in behind you, and judges each pixel against the screen where it is.
+  A screen that is brighter in the middle, darker in a corner or a slightly different green at one side
+  keys as cleanly as an even one. Shadows on the screen still read as screen.
+- **It cleans the edges.** Where hair or motion blur is partly see-through, the screen's share is taken
+  out of its colour, so it shows its own colour over the new background, not a green halo. The green cast
+  on skin and clothes near the screen is taken off too, keeping each pixel's brightness.
+
+| Setting | What it does |
+| --- | --- |
+| Key colour | *Find it automatically* (as it comes), *Green screen*, *Blue screen*, or *Choose a colour* |
+| Colour | With *Choose a colour*: the screen's colour. Pick it from the screen itself |
+| Follow lighting changes | How quickly the key follows a change of light: *Slowly*, *Normally* (as it comes), *Quickly*, or *Off: find it once* |
+| Even out uneven lighting | Judge each part of the picture against the screen's colour in that part (on as it comes) |
+| Find the colour now | Looks at the picture now and takes the colour at once, without gliding |
+| Similarity | How close to the screen's colour a pixel must be to be removed. Higher removes more: shadows and folds too. Too high eats into the subject |
+| Smoothness | How wide the band of partly removed pixels is. Wider keeps fine hair soft; narrower gives harder edges |
+| Shrink edges | Pulls the kept edge in by this many pixels (or out, under 0), to lose a thin fringe of screen |
+| Soften edges | Softens the kept edge over about this many pixels |
+| Spill reduction | How much of the screen's colour cast is taken off what is kept |
+| Clean edge colours | Takes the screen's share out of the colour of partly see-through edges (on as it comes) |
+| Show | *The keyed image*; *The matte (white is kept)*, for setting Similarity and Smoothness: aim for solid white on you and solid black on the screen; or *The screen colour map*, the colour each part is judged against |
+
+Tips: light the screen as evenly as you can and keep some distance from it, which cuts spill. Start with
+*Show: The matte*, raise *Similarity* until the screen is solid black, then raise *Smoothness* if hair
+looks cut out. Its shader has only been run on OpenGL here; if the log has an error about
+`stagekit-key.effect` on Windows, the filter passes the picture through unchanged; please send the log.
+
+![Smart Key: the camera, keyed, an unevenly lit screen with one colour and evened out, a change of light, a blue screen, the matte and the screen colour map](docs/images/smart-key.png)
 
 ## Scene and source transitions
 

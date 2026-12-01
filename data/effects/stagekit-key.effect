@@ -96,7 +96,11 @@ float key_amount(float3 c, float3 k)
 	float2 pc = chroma(c);
 	float s = dot(pc, kd);
 	float o = abs(pc.x * kd.y - pc.y * kd.x);
-	return (s - o) / km;
+	// A part of the screen in shadow has the screen's hue with less of
+	// everything: its chroma shrinks with its brightness. Judged by
+	// brightness too, it still reads as screen (up to twice darker).
+	float boost = clamp(luma(k) / max(luma(c), 0.001), 1.0, 2.0);
+	return (s - o) / km * boost;
 }
 
 // The screen's colour where uv is: the plate's where it is sure and keeps
@@ -107,7 +111,7 @@ float3 local_key(float2 uv)
 	float2 g = chroma(key_rgb);
 	float2 l = chroma(pl.rgb);
 	float along = dot(l, g) / max(length(l) * length(g), 0.0001);
-	float trust = plate_on * saturate(pl.a * 4.0) * saturate((along - 0.8) * 5.0);
+	float trust = plate_on * saturate(pl.a * 4.0) * saturate((along - 0.25) * 4.0);
 	return lerp(key_rgb, pl.rgb, trust);
 }
 
@@ -120,14 +124,15 @@ float kept(float3 c, float3 k)
 float3 to_linear(float3 c)
 {
 	float3 lo = c / 12.92;
-	float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+	float3 hi = pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), float3(2.4, 2.4, 2.4));
 	return lerp(lo, hi, step(0.04045, c));
 }
 
 // ---- the plate ------------------------------------------------------------
 
 // One plate cell: the mean of the pixels in it that are clearly screen, and
-// what share of it they are.
+// what share of it they are. `plate` is the plate before, `plate_on` 1 when
+// there is one.
 float4 PSGather(VertData v_in) : TARGET
 {
 	float2 base = v_in.uv - cell * 0.5;
@@ -138,7 +143,10 @@ float4 PSGather(VertData v_in) : TARGET
 			float2 at = base + cell * (float2(float(i), float(j)) + 0.5) / 6.0;
 			float4 p = image.Sample(linearClamp, at);
 			float3 c = straight(p);
-			float w = p.a * smoothstep(0.3, 0.6, key_amount(c, key_rgb));
+			// Against the screen's colour learnt here before: a screen whose
+			// colour drifts from one side to the other is learnt outward,
+			// cell by cell, from where it matches.
+			float w = p.a * smoothstep(0.3, 0.6, key_amount(c, local_key(at)));
 			sum += c * w;
 			weight += w;
 		}

@@ -484,6 +484,7 @@ notice and the confirmation are what there is. This is recorded in the handoff.
 | `src/ambient/` | Ambient Background source |
 | `src/shadow/` | Shadow, Glow & Outline filter (id `stagekit_shadow_backdrop`, its first name): shadow or glow in a colour or the picture's own colours, outline, panel, rounded corners |
 | `src/zoom/` | Zoom filter |
+| `src/key/` | Smart Key filter, a chroma key (`stagekit_smart_key`; shader `data/effects/stagekit-key.effect`) |
 | `src/shape/` | Corners & Edges filter (rounds, cuts, notches or scoops corners; trims, softens and outlines edges; never changes the source's size) |
 | `src/view/` | Cropped View source (part of another source as a source, so filters follow the crop) |
 | `src/placement/` | Scene filters: Move Scene Item, Show/Hide Animation, Link Visibility, Match Item, Layout, Fit to Space (keeps one item fitted in a box, filling it or floating centred by shape); Move Source, Move Scene Item's code as a filter on the source it moves; and Show in Scenes (`show-in-scenes.*`), a filter on any source that is a switch for showing and hiding sources across scenes |
@@ -4371,6 +4372,24 @@ Use clang-format 19 (`pip install clang-format==19.1.7`) and `pip install gersem
     screen 138.4 to 77.0. Link Visibility 2.9 to 0.7 µs a tick, Shadow 2.2 to 0.9, Ambient
     Background 13 to 3.5, Show in Scenes 0.6 to 0.3. Fit to Space, untouched, is now the largest.
 <!-- ==== end scene-filters:perf ==== -->
+
+- **Smart Key judges each pixel against a screen colour map, and reads back only a 64 x 36 copy**
+  (`src/key/smart-key.*`, `data/effects/stagekit-key.effect`; the owner, 2026-11-30: "an intelligent
+  and very effective chroma key/green screen/color key plugin that can dynamically remove the
+  background and add it as a source filter"). A pixel's key amount is its chroma along the key
+  colour's less the chroma across it, over the key's strength, boosted up to twice for a pixel
+  darker than the key (a shadow on the screen keeps its hue). The plate (32 x 18, 16-bit) is
+  gathered once a frame from pixels clearly screen against the plate before (so a screen whose
+  colour drifts is learnt outward), filled in under the subject in four widening passes and followed
+  over time; it is made afresh (`plate_reset_`) when the key colour jumps (mode, chosen colour, Find
+  the colour now, a look more than 0.2 off). The key colour is found on the CPU (`find_key_colour`:
+  36 hue bins, edges weighted) from a copy staged in one frame and mapped `kReadAfterFrames` (2)
+  later, at most every 0.2 s while searching and then at the follow rate; never in the frame it is
+  drawn. **OBS clears an effect's values after each technique**: every uniform is set again before
+  each pass (`set_scalars`, `set_textures`). `key_mode`, `key_follow` and `view` are saved by number,
+  append-only. Tested in `[smart key: ...]` (`tests/smart-key-test.hpp`, alone with
+  `STAGEKIT_TEST_ONLY_SMART_KEY`, its own run in `run-tests.sh`; sheet `docs/images/smart-key.png`
+  from `$out/smart-key`). Only OpenGL; not seen on Windows or a real camera.
 
 ## Conventions
 

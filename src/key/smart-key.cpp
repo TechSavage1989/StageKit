@@ -128,23 +128,23 @@ public:
 			obs_log(LOG_ERROR, "Smart Key: failed to load effect: %s", errors ? errors : "not found");
 		bfree(errors);
 		if (effect_) {
-			for (auto &[param, name] : std::initializer_list<std::pair<gs_eparam_t **, const char *>>{
-				     {&p_image_, "image"},
-				     {&p_plate_, "plate"},
-				     {&p_matte_, "matte"},
-				     {&p_key_, "key_rgb"},
-				     {&p_lo_, "key_lo"},
-				     {&p_hi_, "key_hi"},
-				     {&p_spill_, "spill"},
-				     {&p_unmix_, "unmix"},
-				     {&p_plate_on_, "plate_on"},
-				     {&p_texel_, "texel"},
-				     {&p_cell_, "cell"},
-				     {&p_radius_, "radius"},
-				     {&p_erode_, "erode"},
-				     {&p_mix_, "mix_rate"},
-				     {&p_view_, "view"},
-				     {&p_linear_, "linear_out"}})
+			for (auto &[param, name] :
+			     std::initializer_list<std::pair<gs_eparam_t **, const char *>>{{&p_image_, "image"},
+											    {&p_plate_, "plate"},
+											    {&p_matte_, "matte"},
+											    {&p_key_, "key_rgb"},
+											    {&p_lo_, "key_lo"},
+											    {&p_hi_, "key_hi"},
+											    {&p_spill_, "spill"},
+											    {&p_unmix_, "unmix"},
+											    {&p_plate_on_, "plate_on"},
+											    {&p_texel_, "texel"},
+											    {&p_cell_, "cell"},
+											    {&p_radius_, "radius"},
+											    {&p_erode_, "erode"},
+											    {&p_mix_, "mix_rate"},
+											    {&p_view_, "view"},
+											    {&p_linear_, "linear_out"}})
 				*param = gs_effect_get_param_by_name(effect_, name);
 		}
 		tr_input_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
@@ -216,6 +216,8 @@ public:
 		}
 		std::lock_guard lock(key_mutex_);
 		if (s.mode == KeyMode::Chosen) {
+			if (key_ != s.chosen)
+				plate_reset_ = true;
 			key_ = s.chosen;
 			target_ = s.chosen;
 			found_ = true;
@@ -226,6 +228,7 @@ public:
 			target_ = key_;
 			found_ = false;
 			snap_ = true;
+			plate_reset_ = true;
 		}
 		blue_now_ = s.mode == KeyMode::Blue;
 		first_ = false;
@@ -300,38 +303,40 @@ public:
 			std::lock_guard lock(key_mutex_);
 			key = key_;
 		}
-		vec3 key3;
-		vec3_set(&key3, key[0], key[1], key[2]);
-		gs_effect_set_vec3(p_key_, &key3);
+		u_.key = key;
 		// Similarity: how far from the screen's own colour still counts as
 		// screen. Smoothness: how wide the part-kept band below that is.
 		const float hi = std::clamp(1.0f - s.similarity, 0.02f, 1.5f);
 		const float lo = hi - std::max(s.smoothness, 0.01f);
-		gs_effect_set_float(p_lo_, lo);
-		gs_effect_set_float(p_hi_, hi);
-		gs_effect_set_float(p_spill_, s.spill);
-		gs_effect_set_float(p_unmix_, s.unmix ? 1.0f : 0.0f);
-		gs_effect_set_float(p_mix_, 1.0f);
-		gs_effect_set_float(p_erode_, 1.0f);
-		gs_effect_set_float(p_view_, (float)s.view);
-		gs_effect_set_float(p_linear_, 0.0f);
+		u_.lo = lo;
+		u_.hi = hi;
+		u_.spill = s.spill;
+		u_.unmix = s.unmix ? 1.0f : 0.0f;
+		u_.mix = 1.0f;
+		u_.erode = 1.0f;
+		u_.view = (float)s.view;
+		u_.linear = 0.0f;
+		u_.plate_on = 0.0f;
 
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 		const bool srgb_was = gs_framebuffer_srgb_enabled();
 		gs_enable_framebuffer_srgb(false);
 
-		if (new_frame || !plate_valid_)
+		// The plate is only made while it is used: to judge by, or shown.
+		if ((s.even || s.view == 2) && (new_frame || !plate_valid_))
 			make_plate(input, w, h, dt, s.follow);
+		if (!s.even && s.view != 2)
+			plate_valid_ = false;
 		gs_texture_t *plate = plate_valid_ ? gs_texrender_get_texture(tr_plate_[plate_cur_]) : nullptr;
-		gs_effect_set_float(p_plate_on_, s.even && plate ? 1.0f : 0.0f);
+		u_.plate_on = s.even && plate ? 1.0f : 0.0f;
 
 		// The matte, and shrunk or grown.
 		gs_texture_t *matte = nullptr;
 		if (pass(tr_matte_, w, h, "Key", input, plate, nullptr, 0.0f, 1.0f / w, 1.0f / h))
 			matte = gs_texrender_get_texture(tr_matte_);
 		if (matte && std::fabs(s.choke) >= 0.25f) {
-			gs_effect_set_float(p_erode_, s.choke > 0.0f ? 1.0f : 0.0f);
+			u_.erode = s.choke > 0.0f ? 1.0f : 0.0f;
 			if (pass(tr_choke_, w, h, "Choke", input, plate, matte, std::fabs(s.choke), 1.0f / w, 1.0f / h))
 				matte = gs_texrender_get_texture(tr_choke_);
 		}
@@ -344,7 +349,8 @@ public:
 		const bool linear = gs_get_linear_srgb();
 		const bool previous = gs_framebuffer_srgb_enabled();
 		gs_enable_framebuffer_srgb(linear);
-		gs_effect_set_float(p_linear_, linear ? 1.0f : 0.0f);
+		u_.linear = linear ? 1.0f : 0.0f;
+		set_scalars();
 		set_textures(input, plate, matte);
 		gs_effect_set_float(p_radius_, s.feather);
 		vec2 texel;
@@ -361,6 +367,24 @@ private:
 	{
 		std::lock_guard lock(key_mutex_);
 		return found_;
+	}
+
+	// OBS clears an effect's values after each technique it runs, so every
+	// value is set again before each pass.
+	void set_scalars()
+	{
+		vec3 key3;
+		vec3_set(&key3, u_.key[0], u_.key[1], u_.key[2]);
+		gs_effect_set_vec3(p_key_, &key3);
+		gs_effect_set_float(p_lo_, u_.lo);
+		gs_effect_set_float(p_hi_, u_.hi);
+		gs_effect_set_float(p_spill_, u_.spill);
+		gs_effect_set_float(p_unmix_, u_.unmix);
+		gs_effect_set_float(p_plate_on_, u_.plate_on);
+		gs_effect_set_float(p_mix_, u_.mix);
+		gs_effect_set_float(p_erode_, u_.erode);
+		gs_effect_set_float(p_view_, u_.view);
+		gs_effect_set_float(p_linear_, u_.linear);
 	}
 
 	void set_cell()
@@ -390,6 +414,7 @@ private:
 		vec4_zero(&clear);
 		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
 		gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+		set_scalars();
 		set_textures(image, plate, matte);
 		gs_effect_set_float(p_radius_, radius);
 		vec2 texel;
@@ -405,8 +430,19 @@ private:
 	// The screen's colour map: gathered, filled in, followed.
 	void make_plate(gs_texture_t *input, uint32_t, uint32_t, double dt, KeyFollow follow)
 	{
-		if (!pass(tr_fill_[0], kPlateW, kPlateH, "Gather", input, nullptr, nullptr, 0.0f, 1.0f / kPlateW,
-			  1.0f / kPlateH))
+		{
+			std::lock_guard lock(key_mutex_);
+			if (plate_reset_)
+				plate_valid_ = false;
+			plate_reset_ = false;
+		}
+		gs_texture_t *earlier = plate_valid_ ? gs_texrender_get_texture(tr_plate_[plate_cur_]) : nullptr;
+		const float plate_on = u_.plate_on;
+		u_.plate_on = earlier ? 1.0f : 0.0f;
+		const bool gathered = pass(tr_fill_[0], kPlateW, kPlateH, "Gather", input, earlier, nullptr, 0.0f,
+					   1.0f / kPlateW, 1.0f / kPlateH);
+		u_.plate_on = plate_on;
+		if (!gathered)
 			return;
 		int cur = 0;
 		float step = 1.0f;
@@ -421,11 +457,11 @@ private:
 		const double tau = follow_seconds(follow);
 		const float rate = plate_valid_ && dt > 0.0 ? (float)(1.0 - std::exp(-dt / tau)) : 1.0f;
 		gs_texture_t *before = plate_valid_ ? gs_texrender_get_texture(tr_plate_[plate_cur_]) : fresh;
-		gs_effect_set_float(p_mix_, rate);
+		u_.mix = rate;
 		if (!pass(tr_plate_[plate_cur_ ^ 1], kPlateW, kPlateH, "Follow", fresh, before, nullptr, 0.0f,
 			  1.0f / kPlateW, 1.0f / kPlateH))
 			return;
-		gs_effect_set_float(p_mix_, 1.0f);
+		u_.mix = 1.0f;
 		plate_cur_ ^= 1;
 		plate_valid_ = true;
 	}
@@ -478,9 +514,15 @@ private:
 		if (!found || mode == KeyMode::Chosen)
 			return;
 		const std::array<float, 3> seen{rgb[0], rgb[1], rgb[2]};
-		const bool first = !found_ || snap_;
+		// A screen of quite another colour (another screen, the light
+		// switched) is taken at once, and the plate learnt afresh.
+		float jump = 0.0f;
+		for (int i = 0; i < 3; i++)
+			jump = std::max(jump, std::fabs(seen[i] - key_[i]));
+		const bool first = !found_ || snap_ || jump > 0.2f;
 		target_ = seen;
 		if (first) {
+			plate_reset_ = true;
 			key_ = seen;
 			snap_ = false;
 		}
@@ -512,13 +554,18 @@ private:
 
 	obs_source_t *source_;
 	gs_effect_t *effect_ = nullptr;
-	gs_eparam_t *p_image_ = nullptr, *p_plate_ = nullptr, *p_matte_ = nullptr, *p_key_ = nullptr,
-		    *p_lo_ = nullptr, *p_hi_ = nullptr, *p_spill_ = nullptr, *p_unmix_ = nullptr,
-		    *p_plate_on_ = nullptr, *p_texel_ = nullptr, *p_cell_ = nullptr, *p_radius_ = nullptr,
-		    *p_erode_ = nullptr, *p_mix_ = nullptr, *p_view_ = nullptr, *p_linear_ = nullptr;
+	gs_eparam_t *p_image_ = nullptr, *p_plate_ = nullptr, *p_matte_ = nullptr, *p_key_ = nullptr, *p_lo_ = nullptr,
+		    *p_hi_ = nullptr, *p_spill_ = nullptr, *p_unmix_ = nullptr, *p_plate_on_ = nullptr,
+		    *p_texel_ = nullptr, *p_cell_ = nullptr, *p_radius_ = nullptr, *p_erode_ = nullptr,
+		    *p_mix_ = nullptr, *p_view_ = nullptr, *p_linear_ = nullptr;
 	gs_texrender_t *tr_input_ = nullptr, *tr_matte_ = nullptr, *tr_choke_ = nullptr, *tr_look_ = nullptr;
 	std::array<gs_texrender_t *, 2> tr_fill_{};
 	std::array<gs_texrender_t *, 2> tr_plate_{};
+	struct Uniforms {
+		std::array<float, 3> key{0.0f, 1.0f, 0.0f};
+		float lo = 0.4f, hi = 0.6f, spill = 0.0f, unmix = 0.0f, plate_on = 0.0f, mix = 1.0f, erode = 1.0f,
+		      view = 0.0f, linear = 0.0f;
+	} u_; // only touched while drawing
 	int plate_cur_ = 0;
 	bool plate_valid_ = false;
 	gs_stagesurf_t *stage_ = nullptr;
@@ -538,6 +585,7 @@ private:
 	std::array<float, 3> target_{0.1f, 0.75f, 0.25f};
 	bool found_ = false;
 	bool snap_ = true;
+	bool plate_reset_ = true;
 	bool blue_now_ = false;
 	int looks_ = 0;
 	std::string said_;
@@ -608,19 +656,19 @@ obs_properties_t *get_properties(void *data)
 	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Matte"), 1);
 	obs_property_list_add_int(view, obs_module_text("SmartKey.View.Plate"), 2);
 
-	for (const auto &[name, key] : std::initializer_list<std::pair<const char *, const char *>>{
-		     {"key_mode", "SmartKey.Mode.Tip"},
-		     {"key_color", "SmartKey.Color.Tip"},
-		     {"key_follow", "SmartKey.Follow.Tip"},
-		     {"even_light", "SmartKey.Even.Tip"},
-		     {"find_now", "SmartKey.FindNow.Tip"},
-		     {"similarity", "SmartKey.Similarity.Tip"},
-		     {"smoothness", "SmartKey.Smoothness.Tip"},
-		     {"choke", "SmartKey.Choke.Tip"},
-		     {"feather", "SmartKey.Feather.Tip"},
-		     {"spill", "SmartKey.Spill.Tip"},
-		     {"unmix", "SmartKey.Unmix.Tip"},
-		     {"view", "SmartKey.View.Tip"}})
+	for (const auto &[name, key] :
+	     std::initializer_list<std::pair<const char *, const char *>>{{"key_mode", "SmartKey.Mode.Tip"},
+									  {"key_color", "SmartKey.Color.Tip"},
+									  {"key_follow", "SmartKey.Follow.Tip"},
+									  {"even_light", "SmartKey.Even.Tip"},
+									  {"find_now", "SmartKey.FindNow.Tip"},
+									  {"similarity", "SmartKey.Similarity.Tip"},
+									  {"smoothness", "SmartKey.Smoothness.Tip"},
+									  {"choke", "SmartKey.Choke.Tip"},
+									  {"feather", "SmartKey.Feather.Tip"},
+									  {"spill", "SmartKey.Spill.Tip"},
+									  {"unmix", "SmartKey.Unmix.Tip"},
+									  {"view", "SmartKey.View.Tip"}})
 		if (obs_property_t *one = obs_properties_get(props, name))
 			set_tip(one, obs_module_text(key));
 	add_help_line(props, obs_module_text("SmartKey.Help"));
@@ -634,10 +682,10 @@ void get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "key_follow", (int)KeyFollow::Normal);
 	obs_data_set_default_bool(settings, "even_light", true);
 	obs_data_set_default_double(settings, "similarity", 40.0);
-	obs_data_set_default_double(settings, "smoothness", 20.0);
+	obs_data_set_default_double(settings, "smoothness", 35.0);
 	obs_data_set_default_double(settings, "choke", 0.0);
 	obs_data_set_default_double(settings, "feather", 0.5);
-	obs_data_set_default_double(settings, "spill", 60.0);
+	obs_data_set_default_double(settings, "spill", 80.0);
 	obs_data_set_default_bool(settings, "unmix", true);
 	obs_data_set_default_int(settings, "view", 0);
 }
@@ -696,8 +744,8 @@ bool find_key_colour(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t strid
 	int best = -1;
 	double best_weight = 0.0;
 	for (int i = 0; i < kBins; i++) {
-		const double around = bins[i].weight + 0.5 * (bins[(i + 1) % kBins].weight +
-							      bins[(i + kBins - 1) % kBins].weight);
+		const double around =
+			bins[i].weight + 0.5 * (bins[(i + 1) % kBins].weight + bins[(i + kBins - 1) % kBins].weight);
 		if (around > best_weight) {
 			best_weight = around;
 			best = i;
