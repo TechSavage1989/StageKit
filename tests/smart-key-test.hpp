@@ -46,7 +46,13 @@ inline uint8_t byte(float value)
 // Fictional raw camera input. The screen's exposure varies while its chroma
 // stays fixed. The centre contains gray, skin-colored and spilled-gray patches,
 // a soft photographic edge, and existing source alpha that keying must retain.
-inline Frame picture(uint32_t color, bool solid = false)
+// An unevenly lit screen for Even out uneven lighting: its hue drifts from a
+// yellow green on the left to a teal green on the right. The key colour is the
+// middle's, and the two sides are well outside the default similarity of it.
+inline constexpr math::Rgb kUnevenLeft{0.55f, 0.80f, 0.05f}, kUnevenRight{0.02f, 0.72f, 0.55f};
+inline constexpr uint32_t kUnevenMiddle = 0xff4dc249u; // (0.285, 0.76, 0.30)
+
+inline Frame picture(uint32_t color, bool solid = false, bool uneven = false)
 {
 	Frame pixels(size_t(kWidth) * kHeight * 4);
 	const auto key = rgb(color);
@@ -54,6 +60,13 @@ inline Frame picture(uint32_t color, bool solid = false)
 		for (uint32_t x = 0; x < kWidth; ++x) {
 			const float exposure = 0.65f + 0.35f * float(y) / float(kHeight - 1);
 			math::Rgb value{key.r * exposure, key.g * exposure, key.b * exposure};
+			if (uneven) {
+				const float t = float(x) / float(kWidth - 1);
+				const float lit = 0.85f + 0.15f * float(y) / float(kHeight - 1);
+				value = {(kUnevenLeft.r + (kUnevenRight.r - kUnevenLeft.r) * t) * lit,
+					 (kUnevenLeft.g + (kUnevenRight.g - kUnevenLeft.g) * t) * lit,
+					 (kUnevenLeft.b + (kUnevenRight.b - kUnevenLeft.b) * t) * lit};
+			}
 			float alpha = 1.0f;
 			if (solid) {
 				value = key;
@@ -86,7 +99,7 @@ inline Frame picture(uint32_t color, bool solid = false)
 
 struct Picture {
 	std::atomic<uint32_t> color{kGreen};
-	bool solid = false;
+	bool solid = false, uneven = false;
 	gs_texture_t *texture = nullptr;
 	uint32_t drawn_color = 0;
 };
@@ -107,6 +120,7 @@ inline void register_picture()
 		auto *state = new Picture;
 		state->color = uint32_t(obs_data_get_int(settings, "screen_color"));
 		state->solid = obs_data_get_bool(settings, "solid");
+		state->uneven = obs_data_get_bool(settings, "uneven");
 		// A direct fixture control allows two distinct input draws in one
 		// video frame without waiting for OBS's deferred settings update.
 		proc_handler_add(
@@ -134,7 +148,7 @@ inline void register_picture()
 		auto *state = static_cast<Picture *>(data);
 		const uint32_t color = state->color.load();
 		if (!state->texture || state->drawn_color != color) {
-			const Frame pixels = picture(color, state->solid);
+			const Frame pixels = picture(color, state->solid, state->uneven);
 			const uint8_t *planes[] = {pixels.data()};
 			gs_texture_destroy(state->texture);
 			state->texture = gs_texture_create(kWidth, kHeight, GS_RGBA, 1, planes, 0);
@@ -247,7 +261,7 @@ struct Probe {
 	bool available = false, ready = false, detected = false;
 	double confidence = 0.0;
 	uint32_t key_color = 0;
-	long long issued = 0, completed = 0, pending = 0, skipped = 0, rejected = 0;
+	long long issued = 0, completed = 0, pending = 0, skipped = 0, rejected = 0, plates = 0;
 };
 
 inline Probe probe(obs_source_t *filter)
@@ -265,6 +279,7 @@ inline Probe probe(obs_source_t *filter)
 		result.pending = calldata_int(&call, "pending");
 		result.skipped = calldata_int(&call, "skipped");
 		result.rejected = calldata_int(&call, "rejected");
+		result.plates = calldata_int(&call, "plates");
 		calldata_free(&call);
 	});
 	return result;
@@ -565,6 +580,96 @@ inline void check_background_cycles(QStringList &issues, Fixture &fixture)
 	obs_source_release(other);
 }
 
+// Even out uneven lighting: a screen whose hue drifts across it keys evenly
+// against the screen colour map, the subject stays, and off is as before.
+inline void check_even_light(QStringList &issues, const QString &capture_path)
+{
+	std::vector<std::pair<QString, Frame>> sheets;
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_bool(settings, "uneven", true);
+	auto *camera =
+		obs_source_create_private("stagekit_test_smart_key_picture", "Smart Key uneven screen", settings);
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_int(settings, "color_mode", 1);
+	obs_data_set_int(settings, "key_color", kUnevenMiddle);
+	obs_data_set_double(settings, "feather", 0.0);
+	auto *filter = obs_source_create_private("stagekit_smart_key", "Smart Key even light filter", settings);
+	obs_data_release(settings);
+	if (!camera || !filter) {
+		expect(issues, false, "uneven screen fixture can be created");
+		obs_source_release(filter);
+		obs_source_release(camera);
+		return;
+	}
+	obs_source_inc_showing(camera);
+	obs_source_filter_add(camera, filter);
+	obs_source_set_enabled(filter, false);
+	settle();
+	sheets.emplace_back("Unevenly lit screen", capture(camera));
+	obs_source_set_enabled(filter, true);
+	settle();
+	const auto screen_alpha = [](const Frame &frame) {
+		int most = 0;
+		for (uint32_t y = 4; y < kHeight - 4; y += 6)
+			for (uint32_t x : {3u, 8u, 13u, 146u, 151u, 156u})
+				most = std::max(most, pixel(frame, x, y)[3]);
+		return most;
+	};
+	const Frame plain = capture(camera);
+	sheets.emplace_back("Uneven screen, one key colour", plain);
+	expect(issues, screen_alpha(plain) > 80 && pixel(plain, 80, 10)[3] <= 1,
+	       "uneven fixture: one key colour leaves the drifted sides of the screen");
+	expect(issues, probe(filter).plates == 0, "no screen map is made while Even out uneven lighting is off");
+
+	configure(filter, [](obs_data_t *d) { obs_data_set_bool(d, "even_light", true); });
+	QElapsedTimer timer;
+	timer.start();
+	Frame even;
+	do {
+		even = capture(camera);
+		QCoreApplication::processEvents();
+		QThread::msleep(20);
+	} while (screen_alpha(even) > 6 && timer.elapsed() < 6000);
+	sheets.emplace_back("Even out uneven lighting", even);
+	printf("Smart Key even light: sides' most alpha %d before, %d after %lld ms\n", screen_alpha(plain),
+	       screen_alpha(even), (long long)timer.elapsed());
+	expect(issues, screen_alpha(even) <= 6, "Even out uneven lighting removes the drifted sides of the screen");
+	expect(issues, pixel(even, 80, 66)[3] >= 254 && pixel(even, 58, 38)[3] >= 254,
+	       "the neutral and skin-coloured subject stays opaque with the screen map");
+	bool interior = true;
+	for (uint32_t y = 26; y < 74; y += 4)
+		for (uint32_t x = 40; x < 120; x += 4)
+			if (!(x >= 72 && x < 90 && y >= 42 && y < 54))
+				interior = interior && pixel(even, x, y)[3] >= 250;
+	expect(issues, interior, "the subject's whole interior stays opaque with the screen map");
+	expect(issues, probe(filter).plates > 0, "the screen map is made while the option is on");
+
+	configure(filter, [](obs_data_t *d) { obs_data_set_int(d, "view_mode", 3); });
+	const Frame map = capture(camera);
+	sheets.emplace_back("Screen map view", map);
+	const auto left = pixel(map, 4, 48), right = pixel(map, 155, 48);
+	expect(issues, left[0] > right[0] + 40 && right[2] > left[2] + 40,
+	       "the screen map follows the screen's colour from one side to the other");
+	const auto middle = pixel(map, 80, 48);
+	expect(issues, middle[1] > middle[0] + 60 && middle[1] > middle[2] + 60,
+	       "the screen map is filled in behind the subject with the screen's colour");
+
+	configure(filter, [](obs_data_t *d) {
+		obs_data_set_int(d, "view_mode", 0);
+		obs_data_set_bool(d, "even_light", false);
+	});
+	expect(issues, same_alpha(capture(camera), plain, 0), "switched off, the key is exactly as before");
+	if (!capture_path.isEmpty())
+		expect(issues, save_sheet(QFileInfo(capture_path).dir().filePath("smart-key-even.png"), sheets),
+		       "even light contact sheet is saved");
+
+	obs_source_filter_remove(camera, filter);
+	obs_source_dec_showing(camera);
+	obs_source_release(filter);
+	obs_source_release(camera);
+}
+
 inline void check(QStringList &issues, const QString &capture_path = {})
 {
 	register_picture();
@@ -863,6 +968,7 @@ inline void check(QStringList &issues, const QString &capture_path = {})
 	}
 	check_background_cycles(issues, fixture);
 	check_scene_input(issues);
+	check_even_light(issues, capture_path);
 	expect(issues, save_sheet(capture_path, sheets), "genuine rendered contact sheet is saved");
 	const Probe final = probe(fixture.filter);
 	printf("Smart Key sample counts: issued=%lld completed=%lld pending=%lld skipped=%lld rejected=%lld\n",

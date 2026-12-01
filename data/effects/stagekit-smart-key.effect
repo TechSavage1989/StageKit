@@ -18,9 +18,20 @@ uniform float4 crop; // left, top, right, bottom, as fractions
 uniform float light_wrap;
 uniform int view_mode;
 uniform bool output_linear;
+// Even out uneven lighting: a small map of the screen's own colour (the plate).
+uniform texture2d plate_image; // rgb the screen's colour there, a how sure
+uniform float plate_on;        // 0 or 1; at 0 every pixel is judged against key_rgb exactly
+uniform float2 cell;           // one plate cell, in uv of the source
+uniform float mix_rate;        // 0..1: how far the plate moves to the new one this frame
 
 sampler_state linearClamp {
 	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointClamp {
+	Filter = Point;
 	AddressU = Clamp;
 	AddressV = Clamp;
 };
@@ -64,15 +75,45 @@ float3 straight_color(float4 c)
 	return lerp(low, high, step(float3(0.0031308, 0.0031308, 0.0031308), value));
 }
 
+// How screen-like a colour is next to the key: of the key's hue (cosine of the
+// angle between their chroma) and about as strong (chroma is normalized by
+// brightness, so a shadow on the screen is as strong as the lit screen, while
+// a pixel mixed with the subject at a soft edge is weaker). Always measured
+// against the key itself, never the map, so the map cannot creep onto a pale
+// subject one step at a time.
+float screen_like(float3 c, float lo, float hi)
+{
+	float2 g = chroma(key_rgb);
+	float2 l = chroma(c);
+	float along = dot(l, g) / max(length(l) * length(g), 0.00001);
+	float strength = length(l) / max(length(g), 0.00001);
+	return smoothstep(lo, hi, along) * smoothstep(0.65, 0.85, strength);
+}
+
+// How far the map's colour there is used: where it is sure and screen-like.
+float plate_trust(float4 pl)
+{
+	return plate_on * saturate(pl.a * 4.0) * screen_like(pl.rgb, 0.5, 0.75);
+}
+
+// The screen's colour at uv: the plate's where it is sure, else key_rgb. With
+// plate_on 0 this is key_rgb exactly, so the matte is as without the plate.
+float3 local_key(float2 uv)
+{
+	float4 pl = plate_image.Sample(linearClamp, uv);
+	return lerp(key_rgb, pl.rgb, plate_trust(pl));
+}
+
 float4 PSMatte(VertData v_in) : TARGET
 {
 	float3 c = straight_color(image.Sample(linearClamp, v_in.uv));
+	float3 k = local_key(v_in.uv);
 	float width = max(thresholds.y, 0.0001);
-	float distance = length(chroma(c) - chroma(key_rgb));
+	float distance = length(chroma(c) - chroma(k));
 	float colour_alpha = smoothstep(thresholds.x, thresholds.x + width, distance);
 	// Luma protects foreground only when requested. It does not inflate chroma
 	// distance or leave holes in a shaded screen at the default tolerance of 1.
-	float luma_alpha = smoothstep(thresholds.z, thresholds.z + width, abs(luma(c) - luma(key_rgb)));
+	float luma_alpha = smoothstep(thresholds.z, thresholds.z + width, abs(luma(c) - luma(k)));
 	float a = max(colour_alpha, luma_alpha);
 	return float4(a, a, a, 1.0);
 }
@@ -130,9 +171,9 @@ float gamut_room(float value, float direction)
 	return 100000.0;
 }
 
-float3 despill(float3 color)
+float3 despill(float3 color, float3 k)
 {
-	float2 key = raw_chroma(key_rgb);
+	float2 key = raw_chroma(k);
 	float key_length = length(key);
 	if (key_length <= 0.0001 || thresholds.w <= 0.0)
 		return color;
@@ -173,12 +214,16 @@ float4 PSFinal(VertData v_in) : TARGET
 	float keep = step(crop.x, v_in.uv.x) * step(crop.y, v_in.uv.y);
 	keep *= (1.0 - step(1.0 - crop.z, v_in.uv.x)) * (1.0 - step(1.0 - crop.w, v_in.uv.y));
 	a *= source_pixel.a * keep;
-	float3 color = despill(original);
+	float3 k = local_key(v_in.uv);
+	float3 color = despill(original, k);
 	if (view_mode == 1) {
 		color = float3(a, a, a);
 		a = 1.0;
 	} else if (view_mode == 2) {
 		color = saturate(abs(original - color) * 4.0) * source_pixel.a * keep;
+		a = 1.0;
+	} else if (view_mode == 3) {
+		color = k;
 		a = 1.0;
 	} else if (light_wrap > 0.0) {
 		float4 bg = background_image.Sample(linearClamp, v_in.uv);
@@ -192,6 +237,65 @@ float4 PSFinal(VertData v_in) : TARGET
 	// OBS composites premultiplied colour. Existing source transparency must
 	// survive keying, including expansion and diagnostic-independent output.
 	return float4(color * a, a);
+}
+
+// ---- the plate (Even out uneven lighting) ----------------------------------
+
+// One plate cell: the mean straight colour of the pixels in it that are clearly
+// screen, and what share of it they are. Judged against the plate before
+// (plate_on 1), a screen whose colour drifts from one side to the other is
+// learnt outward, cell by cell, from where it matches the key.
+float4 PSGather(VertData v_in) : TARGET
+{
+	float2 base = v_in.uv - cell * 0.5;
+	float band = thresholds.x + max(thresholds.y, 0.0001);
+	float3 sum = float3(0.0, 0.0, 0.0);
+	float weight = 0.0;
+	for (int j = 0; j < 6; j++) {
+		for (int i = 0; i < 6; i++) {
+			float2 at = base + cell * (float2(float(i), float(j)) + 0.5) / 6.0;
+			float4 p = image.SampleLevel(linearClamp, at, 0);
+			float3 c = straight_color(p);
+			float2 pc = chroma(c);
+			// Near the screen's colour here, and of the key's own hue.
+			float near = 1.0 - smoothstep(band * 0.6, band * 1.6, length(pc - chroma(local_key(at))));
+			float w = p.a * near * screen_like(c, 0.6, 0.85);
+			sum += c * w;
+			weight += w;
+		}
+	}
+	float3 mean = weight > 0.0001 ? sum / weight : key_rgb;
+	return float4(mean, weight / 36.0);
+}
+
+// Fills cells under the subject from the cells round them, one step wider each
+// pass (texel is a plate cell, choke the step in cells).
+float4 PSFill(VertData v_in) : TARGET
+{
+	float4 own = image.Sample(pointClamp, v_in.uv);
+	float3 sum = own.rgb * own.a * 2.0;
+	float weight = own.a * 2.0;
+	float most = 0.0;
+	for (int j = -1; j <= 1; j++) {
+		for (int i = -1; i <= 1; i++) {
+			float2 at = v_in.uv + float2(float(i), float(j)) * texel * choke;
+			float4 n = image.SampleLevel(pointClamp, at, 0);
+			float w = n.a * ((i == 0 || j == 0) ? 0.5 : 0.35);
+			sum += n.rgb * w;
+			weight += w;
+			most = max(most, n.a);
+		}
+	}
+	float3 rgb = weight > 0.0001 ? sum / weight : key_rgb;
+	return float4(rgb, max(own.a, most * 0.85));
+}
+
+// Follows the new plate (image) from the one before (plate_image) by mix_rate.
+float4 PSFollow(VertData v_in) : TARGET
+{
+	float4 before = plate_image.Sample(pointClamp, v_in.uv);
+	float4 now = image.Sample(pointClamp, v_in.uv);
+	return lerp(before, now, mix_rate);
 }
 
 float4 PSSample(VertData v_in) : TARGET
@@ -211,4 +315,7 @@ technique Matte { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMatte
 technique Morphology { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMorphology(v_in); } }
 technique Feather { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeather(v_in); } }
 technique Final { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFinal(v_in); } }
+technique Gather { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGather(v_in); } }
+technique Fill { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFill(v_in); } }
+technique Follow { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFollow(v_in); } }
 technique Sample { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSSample(v_in); } }
