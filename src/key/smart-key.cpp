@@ -10,6 +10,7 @@ the Free Software Foundation; either version 2 of the License, or
 
 #include "smart-key.hpp"
 #include "matte-provider.hpp"
+#include "person-segmenter.hpp"
 #include "readback-fence.hpp"
 #include "../common/filter-input.hpp"
 #include "../common/timing.hpp"
@@ -20,6 +21,7 @@ the Free Software Foundation; either version 2 of the License, or
 #include <graphics/vec3.h>
 #include <graphics/vec4.h>
 #include <plugin-support.h>
+#include <util/bmem.h>
 
 #include <algorithm>
 #include <array>
@@ -51,11 +53,29 @@ constexpr float kPlateFollowSeconds = 0.3f;
 
 // Saved enum values: append only.
 enum class ColorMode { Automatic = 0, Manual = 1 };
+enum class KeyBy { Colour = 0, Person = 1 };
 enum class ViewMode { Final = 0, Matte = 1, Spill = 2, Plate = 3 };
 enum class SpillColor { Key = 0, Custom = 1 };
 enum class SpillReplace { Neutral = 0, Custom = 1 };
 enum class Status { Waiting, NoScreen, Weak, Ready, Manual, NoSampling, Unavailable };
 enum class TuneStatus { Off, Waiting, NotFound, HeldBack, Ready };
+enum class PersonStatus { Off, Loading, Waiting, Ready, Failed };
+
+const char *person_text(PersonStatus status)
+{
+	switch (status) {
+	case PersonStatus::Loading:
+	case PersonStatus::Waiting:
+		return "SmartKey.Person.Waiting";
+	case PersonStatus::Ready:
+		return "SmartKey.Person.Ready";
+	case PersonStatus::Failed:
+		return "SmartKey.Person.Failed";
+	case PersonStatus::Off:
+		break;
+	}
+	return "SmartKey.Person.Waiting";
+}
 
 const char *status_text(Status status)
 {
@@ -120,6 +140,8 @@ struct Settings {
 	key::KeySettings math;
 	key::Crop crop;
 	ColorMode mode = ColorMode::Automatic;
+	KeyBy by = KeyBy::Colour;
+	float person_rate = 15.0f, edge_detail = 0.5f;
 	ViewMode view = ViewMode::Final;
 	bool continuous = false, even_light = false, auto_tune = true, invert = false;
 	float choke = 0.0f, feather = 1.0f, wrap = 0.0f, clean = 4.0f;
@@ -262,6 +284,33 @@ public:
 private:
 	Effect &effect_;
 	gs_texrender_t *output_ = nullptr;
+};
+
+// Key by: Person's upsampling (data/effects/stagekit-person.effect), loaded the
+// first time a filter keys by person. Every value is set at each run.
+struct PersonEffect {
+	gs_effect_t *effect = nullptr;
+	gs_eparam_t *image = nullptr, *mask = nullptr, *guide = nullptr, *texel = nullptr, *detail = nullptr;
+
+	bool load()
+	{
+		char *path = obs_module_file("effects/stagekit-person.effect");
+		char *errors = nullptr;
+		effect = path ? gs_effect_create_from_file(path, &errors) : nullptr;
+		if (!effect)
+			obs_log(LOG_ERROR, "Smart Key: failed to load the person effect: %s",
+				errors ? errors : "not found");
+		bfree(errors);
+		bfree(path);
+		if (!effect)
+			return false;
+		image = gs_effect_get_param_by_name(effect, "image");
+		mask = gs_effect_get_param_by_name(effect, "person_mask");
+		guide = gs_effect_get_param_by_name(effect, "person_guide");
+		texel = gs_effect_get_param_by_name(effect, "person_texel");
+		detail = gs_effect_get_param_by_name(effect, "edge_detail");
+		return image && mask && guide && texel && detail && gs_effect_get_technique(effect, "Person");
+	}
 };
 
 struct RawDrawing {
@@ -444,11 +493,23 @@ public:
 			"out bool tuned, out float similarity, out float luma_tolerance, out float luma_softness, out int status, "
 			"out int tune_status)",
 			[](void *data, calldata_t *call) { static_cast<SmartKey *>(data)->probe(call); }, this);
+		proc_handler_add(
+			obs_source_get_proc_handler(source_),
+			"void smart_key_person_probe(out int status, out int runs, out float ms, out int masks)",
+			[](void *data, calldata_t *call) {
+				auto *self = static_cast<SmartKey *>(data);
+				calldata_set_int(call, "status", int(self->person_status_.load()));
+				calldata_set_int(call, "runs", self->person_runs_.load());
+				calldata_set_float(call, "ms", self->person_ms_.load());
+				calldata_set_int(call, "masks", self->person_masks_.load());
+			},
+			this);
 	}
 
 	~SmartKey()
 	{
 		detector_.reset();
+		segmenter_.reset();
 		set_background(nullptr);
 		obs_enter_graphics();
 		for (auto &slot : readbacks_) {
@@ -456,6 +517,14 @@ public:
 			gs_stagesurface_destroy(slot.stage);
 		}
 		matte_.reset();
+		for (auto &slot : person_reads_) {
+			slot.fence.reset();
+			gs_stagesurface_destroy(slot.stage);
+		}
+		gs_texture_destroy(person_mask_);
+		gs_texrender_destroy(person_guide_);
+		gs_texrender_destroy(person_out_);
+		gs_effect_destroy(person_effect_.effect);
 		for (auto *texture : scratch_)
 			gs_texrender_destroy(texture);
 		for (auto *texture : plates_)
@@ -474,6 +543,9 @@ public:
 	{
 		auto s = std::make_shared<Settings>();
 		s->mode = obs_data_get_int(settings, "color_mode") == 1 ? ColorMode::Manual : ColorMode::Automatic;
+		s->by = obs_data_get_int(settings, "key_by") == int(KeyBy::Person) ? KeyBy::Person : KeyBy::Colour;
+		s->person_rate = number(settings, "person_rate", 15.0f, 2.0f, 30.0f);
+		s->edge_detail = number(settings, "edge_detail", 50.0f, 0.0f, 100.0f) * 0.01f;
 		s->manual_color = uint32_t(obs_data_get_int(settings, "key_color")) | 0xff000000u;
 		s->math.key = unpack(s->manual_color);
 		s->math.similarity = number(settings, "similarity", 10.0f, 0.0f, 100.0f) * 0.01f;
@@ -585,6 +657,7 @@ public:
 				take_tuning(result.tuning);
 		}
 		advance_tuning(seconds);
+		person_tick(*s, seconds);
 		active_color_ = pack(temporal_.advance(seconds));
 		report(*s, seconds);
 		const bool use_background = s->wrap > 0.0f && s->view == ViewMode::Final &&
@@ -642,11 +715,15 @@ public:
 			width_ = w;
 			height_ = h;
 			plate_valid_ = false;
+			++person_generation_;
 		}
 		// Never cache this across draws: Standby/Morph may supply a different
 		// image through the very same filter twice within one OBS video frame.
 		key::KeySettings math = s->math;
 		math.key = temporal_.color();
+		// A person has no key colour: nothing to take out of the edges.
+		if (s->by == KeyBy::Person)
+			math.spill = 0.0f;
 		if (s->auto_tune && tuning_.valid) {
 			math.similarity = tuning_.similarity;
 			math.smoothness = tuning_.smoothness;
@@ -664,7 +741,9 @@ public:
 				if (draw_filter_input(source_, input_, w, h))
 					input = gs_texrender_get_texture(input_);
 			}
-			if (input) {
+			if (input && s->by == KeyBy::Person) {
+				alpha = person_matte(input, w, h, *s);
+			} else if (input) {
 				sample(input, *s);
 				gs_texture_t *plate = s->even_light ? update_plate(input, *s, math) : nullptr;
 				if (!s->even_light)
@@ -787,13 +866,17 @@ private:
 		const Status status = current_status(s);
 		const TuneStatus tune = current_tune_status(s);
 		since_refresh_ += std::isfinite(seconds) ? std::max(seconds, 0.0f) : 0.0f;
-		if ((status != status_.load() || tune != tune_status_.load()) && since_refresh_ >= 0.5f) {
+		const PersonStatus person = person_status_;
+		if ((status != status_.load() || tune != tune_status_.load() || person != person_shown_) &&
+		    since_refresh_ >= 0.5f) {
 			status_ = status;
 			tune_status_ = tune;
+			person_shown_ = person;
 			since_refresh_ = 0.0f;
 			obs_source_update_properties(source_);
 		}
-		const bool waiting = s.mode == ColorMode::Automatic && !detected_ && issued_ > 0;
+		const bool waiting = s.by == KeyBy::Colour && s.mode == ColorMode::Automatic && !detected_ &&
+				     issued_ > 0;
 		waited_ = waiting ? waited_ + std::max(seconds, 0.0f) : 0.0f;
 		if (waiting && waited_ >= 10.0f && !said_waiting_) {
 			said_waiting_ = true;
@@ -829,9 +912,166 @@ private:
 
 public:
 	Status status() const { return status_; }
+	PersonStatus person_status() const { return person_status_; }
 	TuneStatus tune_status() const { return tune_status_; }
 
 private:
+	// Key by: Person. The worker is made when a filter first keys by person
+	// and let go of when it no longer does; the model loads on its thread.
+	void person_tick(const Settings &s, float seconds)
+	{
+		if (s.by != KeyBy::Person) {
+			if (segmenter_) {
+				segmenter_.reset();
+				person_has_mask_ = false;
+			}
+			person_failed_ = false;
+			person_status_ = PersonStatus::Off;
+			return;
+		}
+		if (std::isfinite(seconds) && seconds > 0.0f)
+			person_clock_ = std::min(person_clock_ + seconds, 1.0f);
+		if (!segmenter_ && !person_failed_) {
+			char *path = obs_module_file("models/person-segmenter.skm");
+			if (!path) {
+				person_failed_ = true;
+				obs_log(LOG_WARNING, "Smart Key '%s': the person model is missing",
+					obs_source_get_name(source_));
+			} else {
+				try {
+					segmenter_ = std::make_unique<person::Segmenter>(path);
+					++person_generation_;
+				} catch (const std::system_error &error) {
+					person_failed_ = true;
+					obs_log(LOG_WARNING, "Smart Key '%s': cannot key by person: %s",
+						obs_source_get_name(source_), error.what());
+				}
+			}
+			bfree(path);
+		}
+		if (segmenter_ && segmenter_->state() == person::Segmenter::State::Failed && !person_failed_) {
+			person_failed_ = true;
+			obs_log(LOG_WARNING, "Smart Key '%s': cannot key by person: %s", obs_source_get_name(source_),
+				segmenter_->error().c_str());
+		}
+		if (segmenter_) {
+			person_runs_ = segmenter_->runs();
+			person_ms_ = float(segmenter_->last_ms());
+		}
+		PersonStatus status = PersonStatus::Waiting;
+		if (person_failed_ || person_effect_failed_)
+			status = PersonStatus::Failed;
+		else if (!segmenter_ || segmenter_->state() == person::Segmenter::State::Loading)
+			status = PersonStatus::Loading;
+		else if (person_has_mask_)
+			status = PersonStatus::Ready;
+		person_status_ = status;
+	}
+
+	bool person_resources()
+	{
+		if (person_effect_.effect)
+			return true;
+		if (person_effect_failed_)
+			return false;
+		person_effect_failed_ = !person_effect_.load();
+		person_guide_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		person_out_ = gs_texrender_create(GS_R16F, GS_ZS_NONE);
+		std::vector<uint8_t> solid(person::kPixels, 255);
+		const uint8_t *planes[] = {solid.data()};
+		person_mask_ = gs_texture_create(person::kSize, person::kSize, GS_R8, 1, planes, GS_DYNAMIC);
+		for (auto &slot : person_reads_) {
+			slot.stage = gs_stagesurface_create(person::kSize, person::kSize, GS_RGBA);
+			slot.fence = std::make_unique<key::ReadbackFence>();
+		}
+		if (!person_guide_ || !person_out_ || !person_mask_)
+			person_effect_failed_ = true;
+		if (person_effect_failed_) {
+			gs_effect_destroy(person_effect_.effect);
+			person_effect_.effect = nullptr;
+		}
+		return !person_effect_failed_;
+	}
+
+	// The 256 x 256 picture the model looks at is made at every draw (it also
+	// guides the mask's edges); a copy goes to the worker as often as asked,
+	// read back without waiting, as the colour samples are.
+	gs_texture_t *person_matte(gs_texture_t *input, uint32_t w, uint32_t h, const Settings &s)
+	{
+		if (!person_resources())
+			return nullptr;
+		if (!begin_pass(person_guide_, person::kSize, person::kSize))
+			return nullptr;
+		gs_effect_set_texture_srgb(effect_.image, input);
+		effect_.direction(person::kSize, person::kSize, 0.0f, 0.0f);
+		gs_texture_t *guide = end_pass(person_guide_, effect_, input, person::kSize, person::kSize, "Sample");
+		if (!guide)
+			return nullptr;
+		person_poll();
+		if (segmenter_ && segmenter_->state() == person::Segmenter::State::Ready &&
+		    person_clock_ >= 1.0f / s.person_rate && person_submitted_ != frame_) {
+			for (auto &slot : person_reads_) {
+				if (slot.pending || !slot.stage || !slot.fence || !slot.fence->supported())
+					continue;
+				gs_stage_texture(slot.stage, guide);
+				if (slot.fence->insert()) {
+					slot.pending = true;
+					slot.generation = person_generation_;
+					slot.frame = frame_;
+					person_clock_ = 0.0f;
+					person_submitted_ = frame_;
+				}
+				break;
+			}
+		}
+		if (!person_has_mask_ || !begin_pass(person_out_, w, h))
+			return nullptr;
+		gs_effect_set_texture_srgb(person_effect_.image, input);
+		gs_effect_set_texture(person_effect_.mask, person_mask_);
+		gs_effect_set_texture(person_effect_.guide, guide);
+		vec2 texel;
+		vec2_set(&texel, 1.0f / float(person::kSize), 1.0f / float(person::kSize));
+		gs_effect_set_vec2(person_effect_.texel, &texel);
+		gs_effect_set_float(person_effect_.detail, s.edge_detail);
+		while (gs_effect_loop(person_effect_.effect, "Person"))
+			gs_draw_sprite(input, 0, w, h);
+		gs_blend_state_pop();
+		gs_texrender_end(person_out_);
+		return gs_texrender_get_texture(person_out_);
+	}
+
+	void person_poll()
+	{
+		if (person_polled_ == frame_)
+			return;
+		person_polled_ = frame_;
+		for (auto &slot : person_reads_) {
+			if (!slot.pending)
+				continue;
+			const auto state = slot.fence->poll();
+			if (state == key::ReadbackFence::State::Pending || slot.frame == frame_)
+				continue;
+			if (state == key::ReadbackFence::State::Ready && slot.generation == person_generation_ &&
+			    segmenter_) {
+				uint8_t *data = nullptr;
+				uint32_t stride = 0;
+				if (gs_stagesurface_map(slot.stage, &data, &stride)) {
+					if (data && stride >= person::kSize * 4)
+						segmenter_->submit(data, stride, slot.generation);
+					gs_stagesurface_unmap(slot.stage);
+				}
+			}
+			slot.fence->reset();
+			slot.pending = false;
+		}
+		uint64_t generation = 0;
+		if (segmenter_ && segmenter_->take(person_result_, generation) && generation == person_generation_) {
+			gs_texture_set_image(person_mask_, person_result_.data(), person::kSize, false);
+			person_has_mask_ = true;
+			++person_masks_;
+		}
+	}
+
 	void poll_readbacks()
 	{
 		if (last_polled_ == frame_)
@@ -1179,6 +1419,20 @@ private:
 	bool background_showing_ = false, background_active_ = false;
 	obs_weak_source_t *background_source_ = nullptr;
 	std::string background_id_;
+	// Key by: Person.
+	std::unique_ptr<person::Segmenter> segmenter_;
+	PersonEffect person_effect_;
+	gs_texrender_t *person_guide_ = nullptr, *person_out_ = nullptr;
+	gs_texture_t *person_mask_ = nullptr;
+	std::array<Readback, 2> person_reads_;
+	std::array<uint8_t, person::kPixels> person_result_{};
+	uint64_t person_generation_ = 0, person_polled_ = UINT64_MAX, person_submitted_ = UINT64_MAX;
+	float person_clock_ = 1.0f;
+	bool person_has_mask_ = false, person_failed_ = false, person_effect_failed_ = false;
+	std::atomic<PersonStatus> person_status_{PersonStatus::Off};
+	PersonStatus person_shown_ = PersonStatus::Off;
+	std::atomic<long long> person_runs_{0}, person_masks_{0};
+	std::atomic<float> person_ms_{0.0f};
 };
 
 void slider(obs_properties_t *props, const char *name, const char *label, double low, double high, double step,
@@ -1188,6 +1442,36 @@ void slider(obs_properties_t *props, const char *name, const char *label, double
 	if (suffix)
 		obs_property_float_set_suffix(p, suffix);
 	set_tip(p, obs_module_text((std::string(label) + ".Tip").c_str()));
+}
+
+// What shows depends on two lists at once, so every callback that changes
+// one of them lays the whole window out again.
+void show_for(obs_properties_t *props, obs_data_t *settings)
+{
+	const bool person = obs_data_get_int(settings, "key_by") == int(KeyBy::Person);
+	const bool automatic = obs_data_get_bool(settings, "auto_tune");
+	const auto show = [props](const char *name, bool visible) {
+		if (obs_property_t *p = obs_properties_get(props, name))
+			obs_property_set_visible(p, visible);
+	};
+	show("key_group", !person);
+	show("person_group", person);
+	for (const char *name : {"auto_tune", "even_light"})
+		show(name, !person);
+	for (const char *name : {"similarity", "smoothness", "luma_tolerance"})
+		show(name, !person && !automatic);
+	show("tune_status", !person && automatic);
+	for (const char *name : {"spill_strength", "spill_color_mode", "spill_replace"})
+		show(name, !person);
+	show("spill_color", !person && obs_data_get_int(settings, "spill_color_mode") == int(SpillColor::Custom));
+	show("spill_replace_color",
+	     !person && obs_data_get_int(settings, "spill_replace") == int(SpillReplace::Custom));
+}
+
+bool key_by_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	show_for(props, settings);
+	return true;
 }
 
 bool tune_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -1201,18 +1485,13 @@ bool tune_changed(obs_properties_t *props, obs_property_t *, obs_data_t *setting
 		obs_data_set_double(settings, "luma_tolerance", obs_data_get_double(settings, "tuned_luma") * 100.0);
 	}
 	obs_data_set_bool(settings, "auto_tune_was", automatic);
-	for (const char *name : {"similarity", "smoothness", "luma_tolerance"})
-		obs_property_set_visible(obs_properties_get(props, name), !automatic);
-	obs_property_set_visible(obs_properties_get(props, "tune_status"), automatic);
+	show_for(props, settings);
 	return true;
 }
 
 bool spill_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
-	obs_property_set_visible(obs_properties_get(props, "spill_color"),
-				 obs_data_get_int(settings, "spill_color_mode") == int(SpillColor::Custom));
-	obs_property_set_visible(obs_properties_get(props, "spill_replace_color"),
-				 obs_data_get_int(settings, "spill_replace") == int(SpillReplace::Custom));
+	show_for(props, settings);
 	return true;
 }
 
@@ -1228,6 +1507,23 @@ obs_properties_t *get_properties(void *data)
 {
 	auto *self = static_cast<SmartKey *>(data);
 	auto *props = obs_properties_create();
+	auto *by = obs_properties_add_list(props, "key_by", obs_module_text("SmartKey.KeyBy"), OBS_COMBO_TYPE_LIST,
+					   OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(by, obs_module_text("SmartKey.KeyBy.Colour"), int(KeyBy::Colour));
+	obs_property_list_add_int(by, obs_module_text("SmartKey.KeyBy.Person"), int(KeyBy::Person));
+	set_tip(by, obs_module_text("SmartKey.KeyBy.Tip"));
+	obs_property_set_modified_callback(by, key_by_changed);
+
+	auto *person = obs_properties_create();
+	auto *person_info = obs_properties_add_text(
+		person, "person_status",
+		obs_module_text(person_text(self ? self->person_status() : PersonStatus::Waiting)), OBS_TEXT_INFO);
+	obs_property_text_set_info_word_wrap(person_info, true);
+	slider(person, "person_rate", "SmartKey.PersonRate", 2, 30, 1);
+	slider(person, "edge_detail", "SmartKey.EdgeDetail", 0, 100, 1, "%");
+	obs_properties_add_group(props, "person_group", obs_module_text("SmartKey.PersonGroup"), OBS_GROUP_NORMAL,
+				 person);
+
 	auto *color = obs_properties_create();
 	auto *mode = obs_properties_add_list(color, "color_mode", obs_module_text("SmartKey.ColorMode"),
 					     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1337,6 +1633,9 @@ obs_properties_t *get_properties(void *data)
 
 void get_defaults(obs_data_t *settings)
 {
+	obs_data_set_default_int(settings, "key_by", int(KeyBy::Colour));
+	obs_data_set_default_double(settings, "person_rate", 15.0);
+	obs_data_set_default_double(settings, "edge_detail", 50.0);
 	obs_data_set_default_int(settings, "color_mode", int(ColorMode::Automatic));
 	obs_data_set_default_int(settings, "key_color", 0xff00ff00u);
 	obs_data_set_default_bool(settings, "continuous", false);

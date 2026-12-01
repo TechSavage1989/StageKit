@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../src/key/smart-key-math.hpp"
+#include "../src/key/person-net.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <random>
 #include <vector>
 
@@ -492,6 +497,110 @@ void spill_colour_tests()
 	      "spill replaced with a warm colour tints warm and keeps brightness");
 }
 
+// Key by: Person. The engine runs the shipped model on a photograph (NASA's
+// public-domain astronaut portrait, as scikit-image ships it) and is held to
+// the mask MediaPipe's own runtime made of the same picture.
+std::vector<uint8_t> read_all(const std::string &path)
+{
+	std::ifstream file(path, std::ios::binary);
+	return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+// The pixels of a binary PPM or PGM whose header has no comments.
+bool netpbm(const std::vector<uint8_t> &bytes, size_t pixels, size_t channels, const uint8_t *&data)
+{
+	const size_t want = pixels * channels;
+	if (bytes.size() < want + 10)
+		return false;
+	data = bytes.data() + bytes.size() - want;
+	return true;
+}
+
+void person_tests()
+{
+	const std::string root = STAGEKIT_SOURCE_DIR;
+	const auto model = read_all(root + "/data/models/person-segmenter.skm");
+	stagekit::person::Net net;
+	std::string error;
+	check(net.load(model.data(), model.size(), error), "the person model loads");
+	if (!net.loaded()) {
+		std::fprintf(stderr, "  %s\n", error.c_str());
+		return;
+	}
+	check(net.width() == 256 && net.height() == 256, "the person model takes 256 x 256");
+
+	// Damaged files are refused, never half-loaded.
+	stagekit::person::Net broken;
+	std::vector<uint8_t> cut(model.begin(), model.begin() + std::ptrdiff_t(model.size() / 2));
+	check(!broken.load(cut.data(), cut.size(), error) && !broken.loaded(), "a cut model file is refused");
+	std::vector<uint8_t> wrong = model;
+	wrong[0] = 'X';
+	check(!broken.load(wrong.data(), wrong.size(), error), "a file that is no model is refused");
+	std::vector<uint8_t> longer = model;
+	longer.push_back(0);
+	check(!broken.load(longer.data(), longer.size(), error), "a model with bytes after it is refused");
+
+	const auto photo = read_all(root + "/tests/data/person.ppm");
+	const auto reference = read_all(root + "/tests/data/person-mediapipe-mask.pgm");
+	const uint8_t *pixels = nullptr, *expected = nullptr;
+	if (!netpbm(photo, 256 * 256, 3, pixels) || !netpbm(reference, 64 * 64, 1, expected)) {
+		check(false, "the person test pictures are there");
+		return;
+	}
+	std::vector<float> rgb(256 * 256 * 3), mask(256 * 256);
+	for (size_t i = 0; i < rgb.size(); ++i)
+		rgb[i] = float(pixels[i]) / 255.0f;
+	double best_ms = 1e9;
+	for (int run = 0; run < 3; ++run) {
+		const auto start = std::chrono::steady_clock::now();
+		net.run(rgb.data(), mask.data());
+		best_ms = std::min(
+			best_ms,
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+	}
+	double total = 0.0, worst = 0.0;
+	for (int y = 0; y < 64; ++y)
+		for (int x = 0; x < 64; ++x) {
+			double sum = 0.0;
+			for (int j = 0; j < 4; ++j)
+				for (int i = 0; i < 4; ++i)
+					sum += mask[size_t(y * 4 + j) * 256 + size_t(x * 4 + i)];
+			const double d = std::abs(sum / 16.0 - expected[y * 64 + x] / 255.0);
+			total += d;
+			worst = std::max(worst, d);
+		}
+	const double mean = total / 4096.0;
+	std::printf("person model: %zu operations, %.1f M multiply-adds, %.1f ms a run here; against MediaPipe "
+		    "mean %.4f, worst cell %.3f\n",
+		    net.operations(), double(net.multiply_adds()) / 1e6, best_ms, mean, worst);
+	check(mean < 0.03, "the person mask matches MediaPipe's own (mean difference under 3%)");
+	const auto at = [&](int x, int y) {
+		return mask[size_t(y) * 256 + size_t(x)];
+	};
+	check(at(115, 50) > 0.95f && at(120, 160) > 0.95f, "the face and the chest are the person");
+	check(at(10, 10) < 0.05f && at(240, 60) < 0.05f, "the room behind is not");
+
+	// An empty room, an olive wall lit unevenly with a shelf: no person.
+	for (int y = 0; y < 256; ++y)
+		for (int x = 0; x < 256; ++x) {
+			const float light = 0.55f + 0.35f * float(x) / 255.0f - 0.2f * float(y) / 255.0f;
+			Rgb c{0.42f * light, 0.40f * light, 0.20f * light};
+			if (y > 150 && y < 160 && x > 30 && x < 120)
+				c = {0.30f, 0.20f, 0.12f};
+			float *p = &rgb[(size_t(y) * 256 + size_t(x)) * 3];
+			p[0] = c.r;
+			p[1] = c.g;
+			p[2] = c.b;
+		}
+	net.run(rgb.data(), mask.data());
+	double empty = 0.0;
+	for (float v : mask)
+		empty += v;
+	empty /= double(mask.size());
+	std::printf("person model: an empty olive room reads %.4f person\n", empty);
+	check(empty < 0.05, "an empty room has no person in it");
+}
+
 int main()
 {
 	matte_tests();
@@ -502,6 +611,7 @@ int main()
 	tuning_tests();
 	spill_colour_tests();
 	room_tests();
+	person_tests();
 	if (failures) {
 		std::fprintf(stderr, "%u of %u Smart Key math checks failed\n", failures, checks);
 		return 1;

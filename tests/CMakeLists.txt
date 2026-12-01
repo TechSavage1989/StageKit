@@ -1,6 +1,8 @@
 # Headless render tests (Linux only). Run tests/run-tests.sh.
-add_executable(stagekit-smart-key-math-test smart-key-math-test.cpp)
+add_executable(stagekit-smart-key-math-test smart-key-math-test.cpp ../src/key/person-net.cpp)
 set_target_properties(stagekit-smart-key-math-test PROPERTIES CXX_STANDARD 17)
+target_compile_definitions(stagekit-smart-key-math-test PRIVATE STAGEKIT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_source_files_properties(../src/key/person-net.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 
 add_executable(stagekit-render-test render-test.cpp)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
@@ -19,6 +21,7 @@ set_target_properties(collection-perf PROPERTIES CXX_STANDARD 17)
 add_executable(stagekit-replacement-test replacement-test.cpp)
 target_link_libraries(stagekit-replacement-test PRIVATE OBS::libobs Qt6::Widgets ${CMAKE_DL_LIBS})
 set_target_properties(stagekit-replacement-test PROPERTIES CXX_STANDARD 17)
+target_compile_definitions(stagekit-replacement-test PRIVATE STAGEKIT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 add_executable(
   stagekit-replacement-collection-test
@@ -31,6 +34,7 @@ set_target_properties(stagekit-replacement-collection-test PROPERTIES CXX_STANDA
 add_library(stagekit-replacement-probe MODULE replacement-probe.cpp)
 target_link_libraries(stagekit-replacement-probe PRIVATE OBS::libobs OBS::obs-frontend-api Qt6::Widgets)
 set_target_properties(stagekit-replacement-probe PROPERTIES PREFIX "" CXX_STANDARD 17)
+target_compile_definitions(stagekit-replacement-probe PRIVATE STAGEKIT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # Load supplier and StageKit IDs in the same libobs process. These modules belong to the test build only.
 execute_process(

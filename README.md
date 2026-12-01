@@ -1870,6 +1870,25 @@ Automatic mode looks for the dominant coloured screen, giving extra weight to th
 It holds the first confident result. **Auto-detect** samples again; **Follow lighting changes**
 continuously tracks slow changes with smoothing. No model download or additional runtime is needed.
 
+**No screen? Key by: Person (AI).** Set **Key by** to **Person (AI)** to remove everything but the
+people in the picture, for a camera in an ordinary room with no green screen. A small
+person-finding model built into StageKit runs on the processor a few times a second (about 12 ms
+each time on one core of a test machine), and the edge is laid over the full picture at every
+frame, following the picture's own edges. The screen-colour settings are hidden in this mode;
+Choke / expand, Edge feather, Remove specks, Matte gamma and contrast, Invert matte, Light wrap
+and the crops still apply. Use **View mode: Matte** to check the edges.
+
+| Setting (Person) | Default | What it does |
+| --- | --- | --- |
+| Key by | Screen colour | Screen colour removes a coloured backdrop. Person (AI) keeps the people and removes everything else. |
+| Updates per second | 15 | How often the person is found again. More follows quick movement more closely and uses more processor time. |
+| Edge detail | 50% | How closely the edge follows changes of colour in the picture. Higher gives crisper hair and shoulders; lower a smoother edge. |
+
+The model is MediaPipe's selfie segmenter (Apache License 2.0; its notice is in
+`data/models/LICENSE-person-segmenter.txt`). It finds people best when they fill a fair part of
+the frame, as a webcam does; very small or partly hidden people may be missed, and objects held
+against the body can be cut away.
+
 ![Smart Key synthetic input, keyed result, alpha matte, spill view, feather and blue screen](docs/images/smart-key.png)
 
 Synthetic frames rendered by the actual OBS effect on Direct3D 11. The checks also exercise

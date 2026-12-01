@@ -41,6 +41,10 @@ if(ENABLE_FRONTEND_API)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
 endif()
 
+# The person segmenter's loops are written for the compiler to vectorise; GCC
+# and Clang do that at -O3 (MSVC's /O2 already does).
+set_source_files_properties(src/key/person-net.cpp PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3>")
+
 if(ENABLE_QT)
   find_package(Qt6 COMPONENTS Widgets Core)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
@@ -154,6 +158,10 @@ target_sources(
     src/key/smart-key.hpp
     src/key/smart-key-math.hpp
     src/key/matte-provider.hpp
+    src/key/person-net.cpp
+    src/key/person-net.hpp
+    src/key/person-segmenter.cpp
+    src/key/person-segmenter.hpp
     src/key/readback-fence.cpp
     src/key/readback-fence.hpp
     src/shadow/shadow-backdrop.cpp
@@ -245,4 +253,5 @@ elseif(WIN32)
   add_library(stagekit-replacement-probe MODULE EXCLUDE_FROM_ALL tests/replacement-probe.cpp)
   target_link_libraries(stagekit-replacement-probe PRIVATE OBS::libobs OBS::obs-frontend-api Qt6::Widgets)
   set_target_properties(stagekit-replacement-probe PROPERTIES PREFIX "" CXX_STANDARD 17)
+  target_compile_definitions(stagekit-replacement-probe PRIVATE STAGEKIT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 endif()

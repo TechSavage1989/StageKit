@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Version | 0.1.0 (in `buildspec.json`). First pre-release is `0.1.0-beta1` |
 | Repository | https://github.com/TechSavage1989/StageKit (public; visibility verified, not changed) |
 | Default branch | `main`, which holds all work so far (pull request #1, merged 2026-11-12) |
-| Working branch | claude/project-thread-w7abd4: Smart Key weak backdrops and live status (beta268). |
+| Working branch | claude/project-thread-w7abd4: Smart Key Key by: Person (AI) (beta269). |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
 | Gate | Checks passed |
@@ -22,6 +22,19 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | `LAYOUT`, `MODES_HIDE`, `SCENE_TRANS_OVERRIDE` | 40, 29, 9 |
 | `SHADOW_FLICKER`, `SHADOW_EACH`, `TOOLTIPS` | 32, 13, 12 |
 | The other nineteen gates (the test program's waiting changed for all of them) | all passed |
+
+## Smart Key: Key by Person (AI) (beta269)
+
+The owner, keying an ordinary room, chose AI person segmentation (2026-12-01). Smart Key's new
+*Key by: Person (AI)* runs MediaPipe's selfie segmenter on StageKit's own small CPU engine (no
+onnxruntime, no download): 12.3 ms a run on one core here, 15 runs a second as it comes, the edge
+upsampled every frame against the picture. The engine matches MediaPipe's own output within 1.6%
+mean on the test portrait; in OBS 98.8% of pixels outside the soft edge agree. **Not seen on
+Windows or Direct3D**: the Windows frontend fixture compiles and runs `stagekit-person.effect` with
+the rest of the Smart Key fixture. Open: GPU inference (if the CPU cost is too high on the owner's
+machine), and a model for upper bodies at a distance if the webcam one misses them. The tooltip test
+crashed here in the supplier retro-effects port's destroy on libobs 30 before reaching Smart Key; CI
+runs it on 32.2.2.
 
 ## Smart Key: weak backdrops, live status (beta268)
 
