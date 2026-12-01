@@ -306,8 +306,8 @@ inline void register_photo()
 			return;
 		if (!state->texture) {
 			const uint8_t *planes[] = {state->image.constBits()};
-			state->texture = gs_texture_create(uint32_t(state->image.width()), uint32_t(state->image.height()),
-							   GS_RGBA, 1, planes, 0);
+			state->texture = gs_texture_create(uint32_t(state->image.width()),
+							   uint32_t(state->image.height()), GS_RGBA, 1, planes, 0);
 		}
 		if (!state->texture)
 			return;
@@ -945,7 +945,8 @@ inline PersonProbe person_probe(obs_source_t *filter)
 inline void check_person(QStringList &issues, std::vector<std::pair<QString, Frame>> &sheets)
 {
 	register_photo();
-	const QImage reference = QImage(test_data("person-mediapipe-mask.pgm")).convertToFormat(QImage::Format_Grayscale8);
+	const QImage reference =
+		QImage(test_data("person-mediapipe-mask.pgm")).convertToFormat(QImage::Format_Grayscale8);
 	expect(issues, !reference.isNull(), "person: the reference mask is there");
 	auto *camera = obs_source_create_private("stagekit_test_smart_key_photo", "Smart Key photograph", nullptr);
 	obs_data_t *settings = obs_data_create();
