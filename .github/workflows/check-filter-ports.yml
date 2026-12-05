@@ -66,6 +66,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  route:
+    # Shared routing: idle SERVER2025 runners first, GitHub-hosted otherwise.
+    uses: TechSavageWorks/.github/.github/workflows/pick-runners.yml@main
+    with:
+      jobs: windows
+      hosted-only: windows
+      hosted-label: windows-2022
+      use-server: ${{ vars.USE_SERVER2025 }}
+    secrets: inherit
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -176,8 +185,9 @@ jobs:
             build-ports/filter-results/smart-key.png
             build-ports/filter-results/render.log
   windows:
+    needs: route
     name: Windows OBS 32.2.2 frontend
-    runs-on: ${{ vars.USE_SERVER2025 == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Windows","server2025"]') || 'windows-2022' }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runners).windows }}
     steps:
       - uses: actions/checkout@v4
         with:

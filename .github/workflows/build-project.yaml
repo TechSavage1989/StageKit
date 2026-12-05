@@ -6,6 +6,14 @@ on:
         description: Project name detected by parsing build spec file
         value: ${{ jobs.check-event.outputs.pluginName }}
 jobs:
+  route:
+    # Shared routing: idle SERVER2025 runners first, GitHub-hosted otherwise.
+    uses: TechSavageWorks/.github/.github/workflows/pick-runners.yml@main
+    with:
+      jobs: windows-build
+      hosted-label: windows-2022
+      use-server: ${{ vars.USE_SERVER2025 }}
+    secrets: inherit
   check-event:
     name: Check GitHub Event Data 🔎
     runs-on: ubuntu-24.04
@@ -274,8 +282,8 @@ jobs:
 
   windows-build:
     name: Build for Windows 🪟
-    runs-on: ${{ vars.USE_SERVER2025 == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Windows","server2025"]') || 'windows-2022' }}
-    needs: check-event
+    runs-on: ${{ fromJSON(needs.route.outputs.runners)['windows-build'] }}
+    needs: [route, check-event]
     defaults:
       run:
         shell: pwsh
