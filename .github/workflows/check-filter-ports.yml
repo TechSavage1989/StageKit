@@ -61,6 +61,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   native:
     runs-on: ubuntu-24.04
@@ -173,7 +177,7 @@ jobs:
             build-ports/filter-results/render.log
   windows:
     name: Windows OBS 32.2.2 frontend
-    runs-on: windows-2022
+    runs-on: ${{ vars.USE_SERVER2025 == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Windows","server2025"]') || 'windows-2022' }}
     steps:
       - uses: actions/checkout@v4
         with:
