@@ -12,7 +12,9 @@ jobs:
     with:
       jobs: windows-build
       hosted-label: windows-2022
-      use-server: ${{ vars.USE_SERVER2025 }}
+      # The SERVER2025 runners have no CMake or Visual Studio yet, so every
+      # Windows build routed there fails. Use GitHub-hosted until they do.
+      use-server: 'false'
     secrets: inherit
   check-event:
     name: Check GitHub Event Data 🔎
