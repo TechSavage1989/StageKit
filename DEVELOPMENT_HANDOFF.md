@@ -12,6 +12,7 @@ Read [AGENTS.md](AGENTS.md) first. This file is the current state.
 | Working branch | claude/project-thread-w7abd4: Smart Key Key by: Person (AI) (beta269). |
 | Releases / update feed | GitHub releases on this repository, which the plugin's updater reads (`src/update/`) |
 | Built against | OBS 31.1.1 (`buildspec.json`). The owner runs OBS 32.2.2 on Windows |
+| README | Moved to the shared showcase layout on Dec 6 2026 (docs only, no version bump): a short front page; the full guide, its Setting tables (checked by `scripts/check-guide-settings.py`) and full troubleshooting are in `docs/USER_GUIDE.md`. `docs/images/scene-corners.png` is referenced but has never been committed (`tests/run-tests.sh` makes it) |
 | Gate | Checks passed |
 | --- | --- |
 | `MORPH_UI_TASK` (new; five runs) | 27 of 27 each time |
