@@ -294,7 +294,8 @@ ordinary OBS source near a different edge, including restore and the switch with
 ## Checking setting names in the guide
 
 Run python3 scripts/check-guide-settings.py after changing a Setting table or an English
-control label. It checks only the first column of those tables. Keep the comparison tables
+control label. It checks only the first column of those tables, in `docs/USER_GUIDE.md` (moved
+there from the README on 2026-12-06). Keep the comparison tables
 and holding scene recipe linked to their detailed guide sections.
 
 ## Stream Deck controls and image settings
@@ -501,7 +502,8 @@ notice and the confirmation are what there is. This is recorded in the handoff.
 | `tests/` | Headless libobs tests, test-image generators, `run-tests.sh` |
 | `streamdeck/` | The Stream Deck plugin (TypeScript, Elgato's SDK 3, Node): `src/` (the link to OBS over obs-websocket, the key types), `com.techsavage1989.stagekit.sdPlugin/` (manifest, settings pages, icons), `tests/`, `tools/make-icons.py`. It has its own `package.json`. The native Views library embeds a selected set of its tracked artwork; the OBS plugin has no dependency on the installed companion |
 | `scripts/` | Repository checks (`check-root.sh`, `root-allowlist.txt`); `rebuild-collection.py` writes a StageKit collection from an old one and `upgrade-collection.py` brings a StageKit collection up to date; `merge-capture-scenes.py` adds the two layout scenes (Live, Chat Live) and `merge-holding-scenes.py` the holding scene (Standby) to a StageKit collection for a side-by-side trial. All four read one file and write another; the owner's collections are private and never committed |
-| `docs/images/` | README imagery, produced by the tests |
+| `docs/images/` | README and user guide imagery, produced by the tests; `logo.png` is the Stream Deck plugin's marketplace icon |
+| `docs/USER_GUIDE.md` | The full user guide (every tool, its Setting tables, Stream Deck keys, remote control, full troubleshooting). `README.md` is the short showcase front page that links into it |
 | `.claude/settings.json` | Claude Code's project settings: allows the Workflow tool without a prompt (the owner, 2026-11-18). Only this file is tracked; `settings.local.json` stays ignored |
 | `cmake/`, `build-aux/`, `.github/` | From the official obs-plugintemplate; change only when needed |
 
@@ -3604,7 +3606,7 @@ Use clang-format 19 (`pip install clang-format==19.1.7`) and `pip install gersem
   test procs are added by `go_to_scene_add_test_calls`. Each scene filter has a block of its own,
   between `==== scene-filters:<unit> ====` and `==== end scene-filters:<unit> ====` lines, in
   `src/plugin-main.cpp` (includes and registration), `CMakeLists.txt`, `data/locale/en-US.ini`,
-  `tests/ambient-test.cpp`, `README.md` and here; write only inside your own. `tests/run-tests.sh`
+  `tests/ambient-test.cpp`, `docs/USER_GUIDE.md` (and the README's Development section) and here; write only inside your own. `tests/run-tests.sh`
   stops on a locale key used twice and on a failed build.
 <!-- ==== scene-filters:all-sources ==== -->
 - **Every scene filter's *Sources covered* starts with *All sources*** (2026-11-17; the owner: "the
@@ -4472,8 +4474,10 @@ Use clang-format 19 (`pip install clang-format==19.1.7`) and `pip install gersem
 - Every user-visible string goes in `data/locale/en-US.ini`; wording is plain and describes what the
   user sees, not the mechanism.
 - New features get a headless test section and, where they draw, a contact sheet for the README.
-- Update `README.md` in the same pull request when behaviour or settings change, and regenerate the
-  affected images in `docs/images/`.
+- Update `docs/USER_GUIDE.md` (and `README.md` when a headline feature, requirement or install step
+  changes) in the same pull request when behaviour or settings change, and regenerate the
+  affected images in `docs/images/`. The README stays a short front page (shared standard, section 1);
+  detail goes in the guide, whose image paths are `images/...` and links to root files `../...`.
 
 ## Branches and pull requests
 
