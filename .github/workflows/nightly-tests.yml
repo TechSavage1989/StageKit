@@ -1,69 +1,17 @@
-name: Check StageKit replacement filters
+name: Nightly full tests
+# The full test suite runs nightly, not on every pull request or release
+# (the owner, 2026-12-06: quicker releases with fewer tests). Pull requests
+# and releases are gated on the quick core set in core-checks.yml. Run this
+# by hand (workflow_dispatch) when a change needs the whole suite first.
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/check-filter-ports.yml'
-      - 'CMakeLists.txt'
-      - 'cmake/common/stagekit-ports.cmake'
-      - 'data/components/**'
-      - 'data/effects/stagekit-*.effect'
-      - 'data/locale/en-US.ini'
-      - 'data/ports.json'
-      - 'scripts/*obs-ports.py'
-      - 'src/components/**'
-      - 'src/common/alpha-bounds.hpp'
-      - 'src/common/kawase-blur.*'
-      - 'src/common/timing.*'
-      - 'src/ambient/ambient-background.cpp'
-      - 'src/placement/fit-engine.cpp'
-      - 'src/placement/scene-fit.cpp'
-      - 'src/dock/arrange.cpp'
-      - 'src/dock/stagekit-dock.cpp'
-      - 'src/look/look-paint.*'
-      - 'src/look/scene-shadow.cpp'
-      - 'tests/alpha-bounds-test.cpp'
-      - 'tests/visible-bounds-reuse-test.hpp'
-      - 'tests/shadow-reuse-test.hpp'
-      - 'tests/windows-render-timing-test.hpp'
-      - 'tests/check-render-performance.sh'
-      - 'tests/collection-perf.cpp'
-      - 'tests/perf-compare.py'
-      - 'tests/make-perf-collection.py'
-      - 'tests/make-shadow-perf-collection.py'
-      - 'src/countdown/**'
-      - 'src/controller/**'
-      - 'src/placement/scene-modes.*'
-      - 'src/placement/visibility-link.*'
-      - 'src/capture/app-capture.cpp'
-      - 'src/frame/**'
-      - 'src/key/**'
-      - 'tests/smart-key*'
-      - 'src/api/vendor-api.cpp'
-      - 'src/common/item-transition.*'
-      - 'src/placement/show-in-scenes.*'
-      - 'src/placement/scene-transitions.*'
-      - 'src/transition/**'
-      - 'src/view/cropped-view.*'
-      - 'tests/show-in-scenes-camera.hpp'
-      - 'tests/countdown*-test.hpp'
-      - 'tests/scene-controller*-test.hpp'
-      - 'tests/control-panel-test.hpp'
-      - 'tests/reset-stats-test.hpp'
-      - 'tests/studio-transition-test.hpp'
-      - 'tests/auto-frame-detection-test.hpp'
-      - 'tests/window-morph-test.hpp'
-      - 'tests/capture-settings-test.hpp'
-      - 'src/plugin-main.cpp'
-      - 'src/third-party/ports/**'
-      - 'streamdeck/**'
-      - 'tests/CMakeLists.txt'
-      - 'tests/*replacement*'
+  schedule:
+    - cron: '0 9 * * *'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   route:
@@ -91,22 +39,7 @@ jobs:
           c++ -std=c++17 -O3 -Wall -Wextra -Werror -DSTAGEKIT_SOURCE_DIR="\"$PWD\"" tests/smart-key-math-test.cpp src/key/person-net.cpp -o "$RUNNER_TEMP/smart-key-math"
           "$RUNNER_TEMP/smart-key-math"
       - name: Install OBS development files
-        run: |
-          set -euo pipefail
-          obs_deb="$RUNNER_TEMP/OBS-Studio-32.2.2-Ubuntu-24.04-x86_64.deb"
-          curl --fail --location --retry 3 --retry-delay 2 --retry-max-time 180 --connect-timeout 15 --max-time 180 \
-            --output "$obs_deb" \
-            https://github.com/obsproject/obs-studio/releases/download/32.2.2/OBS-Studio-32.2.2-Ubuntu-24.04-x86_64.deb
-          printf '%s  %s\n' b6557ca2059287210332accc94c267094050489cffffc5c832e746e3a418dab0 "$obs_deb" | sha256sum --check --strict
-          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y "$obs_deb" libsimde-dev qt6-base-dev qt6-base-private-dev qt6-svg-dev gdb libcurl4-openssl-dev ninja-build xvfb xauth libgl1-mesa-dri python3-pil
-          sudo ldconfig
-          test "$(dpkg-query -W -f='${Version}' obs-studio)" = 32.2.2
-          test "$(pkg-config --modversion libobs)" = 32.2.2
-          # The official package uses /usr/local; the headless fixtures use the PPA module paths.
-          sudo mkdir -p /usr/share/obs
-          sudo ln -sT /usr/local/lib/x86_64-linux-gnu/obs-plugins /usr/lib/x86_64-linux-gnu/obs-plugins
-          sudo ln -sT /usr/local/share/obs/obs-plugins /usr/share/obs/obs-plugins
+        run: bash .github/scripts/install-obs-ci.sh
       - name: Build plugin and source ports
         run: |
           cmake -S . -B build-ports -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTAGEKIT_BUILD_TESTS=ON
@@ -216,24 +149,22 @@ jobs:
         with:
           name: stagekit-auto-frame-windows
           path: build_x64/frontend-results/
-  deck-assets:
+  full-suite:
+    name: Full headless test suite
     runs-on: ubuntu-24.04
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --prefix streamdeck --quiet
-      - name: Check the companion settings pages and key images
+      - name: Install OBS development files
+        run: bash .github/scripts/install-obs-ci.sh
+      - name: Run tests/run-tests.sh
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
-          python3 -m venv "$RUNNER_TEMP/icons"
-          "$RUNNER_TEMP/icons/bin/pip" install --quiet pillow
-          cd streamdeck
-          "$RUNNER_TEMP/icons/bin/python" tools/make-action-icons.py
-          "$RUNNER_TEMP/icons/bin/python" tools/make-plugin-files.py
-          plugin=com.techsavage1989.stagekit.sdPlugin
-          paths=("$plugin/manifest.json")
-          for key in obsfilter obssource obsmute obsstudio studiotransition obscamera movesourceport moveswapport timer resetstats measurebars rememberratio measureandremember view; do
-            paths+=("$plugin/ui/$key.html" "$plugin/imgs/actions/$key")
-          done
-          git diff --exit-code -- "${paths[@]}"
+          bash tests/run-tests.sh "$PWD/build-tests/out" 2>&1 | tee "$RUNNER_TEMP/run-tests.log"
+          grep -c 'ALL PASSED' "$RUNNER_TEMP/run-tests.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stagekit-full-suite
+          path: build-tests/out/

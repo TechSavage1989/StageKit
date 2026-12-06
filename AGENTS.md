@@ -4477,6 +4477,17 @@ Use clang-format 19 (`pip install clang-format==19.1.7`) and `pip install gersem
 
 ## Branches and pull requests
 
+- **Quick core checks gate releases; the full suite runs nightly** (the owner, 2026-12-06: "quicker
+  releases with less tests overall ... starting now"). This supersedes older statements in this file
+  that a Windows frontend run, a performance comparison or the full suite must pass before a merge or
+  release. Gate a merge or beta only on: the builds in `pr-pull.yaml` (Windows, macOS, Linux, Stream
+  Deck), formatting, repository checks and `core-checks.yml` (scalar checks, OBS launched with
+  StageKit and its main features driven by `tests/check-replacement-frontend.sh`, the Stream Deck
+  pages), plus any single test section that covers what the change touched. The rest (collection
+  renders, camera and ambient fixtures, the frozen-baseline performance comparison, the Windows
+  portable-OBS frontend and `tests/run-tests.sh`) runs in `nightly-tests.yml` at 09:00 UTC, or by
+  hand through workflow_dispatch. A nightly failure is fixed in a follow-up; it does not hold a
+  release already out.
 - The owner's standing priority, given 2026-11-23, is Windows first. Prioritize the Windows build,
   OBS frontend checks, installer verification and publication. The Windows and general repository,
   formatting and companion checks must pass on the exact release head. Do not delay that Windows
