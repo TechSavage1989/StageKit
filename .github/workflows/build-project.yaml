@@ -308,6 +308,14 @@ jobs:
           "pluginName=${ProductName}" >> $env:GITHUB_OUTPUT
           "pluginVersion=${ProductVersion}" >> $env:GITHUB_OUTPUT
 
+      # The self-hosted SERVER2025 runners have no CMake on PATH; GitHub's
+      # Windows images do. Match their version so both build alike.
+      - name: Set Up CMake 🔧
+        if: runner.environment == 'self-hosted'
+        uses: lukka/get-cmake@v3.31.6
+        with:
+          cmakeVersion: 3.31.6
+
       - name: Build Plugin 🧱
         uses: ./.github/actions/build-plugin
         with:
