@@ -1,0 +1,71 @@
+name: Core checks
+# The quick core set every pull request and release is gated on (the owner,
+# 2026-12-06: "quicker releases with less tests overall"). Together with the
+# builds in pr-pull.yaml it covers: the plugin builds on every platform, the
+# fast scalar checks, and OBS starting with StageKit loaded and its main
+# features driven through the real frontend. The full suite (collection
+# renders, camera and ambient fixtures, performance comparison, Windows
+# frontend, tests/run-tests.sh) runs nightly in nightly-tests.yml.
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core checks (build, launch, main features)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check visible pixel bounds and Smart Key math
+        run: |
+          c++ -std=c++17 -O2 tests/alpha-bounds-test.cpp -o "$RUNNER_TEMP/alpha-bounds"
+          "$RUNNER_TEMP/alpha-bounds"
+          c++ -std=c++17 -O3 -Wall -Wextra -Werror -DSTAGEKIT_SOURCE_DIR="\"$PWD\"" tests/smart-key-math-test.cpp src/key/person-net.cpp -o "$RUNNER_TEMP/smart-key-math"
+          "$RUNNER_TEMP/smart-key-math"
+      - name: Install OBS development files
+        run: bash .github/scripts/install-obs-ci.sh
+      - name: Build plugin and test probe
+        run: |
+          cmake -S . -B build-ports -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTAGEKIT_BUILD_TESTS=ON
+          cmake --build build-ports --parallel 4
+      - name: Launch OBS with StageKit and drive the main features
+        run: bash tests/check-replacement-frontend.sh build-ports
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stagekit-core-frontend
+          path: build-ports/filter-results/
+          if-no-files-found: ignore
+  deck-assets:
+    name: Stream Deck pages and key images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefix streamdeck --quiet
+      - name: Check the companion settings pages and key images
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icons"
+          "$RUNNER_TEMP/icons/bin/pip" install --quiet pillow
+          cd streamdeck
+          "$RUNNER_TEMP/icons/bin/python" tools/make-action-icons.py
+          "$RUNNER_TEMP/icons/bin/python" tools/make-plugin-files.py
+          plugin=com.techsavage1989.stagekit.sdPlugin
+          paths=("$plugin/manifest.json")
+          for key in obsfilter obssource obsmute obsstudio studiotransition obscamera movesourceport moveswapport timer resetstats measurebars rememberratio measureandremember view; do
+            paths+=("$plugin/ui/$key.html" "$plugin/imgs/actions/$key")
+          done
+          git diff --exit-code -- "${paths[@]}"
